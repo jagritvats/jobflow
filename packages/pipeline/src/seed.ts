@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Profile } from "@jobflow/core";
-import { normCompany } from "@jobflow/core";
+import { DEFAULT_FEED_SIZE, normCompany } from "@jobflow/core";
 import type { SeedCompany } from "./discover.js";
 import { INDIA_EMPLOYER_BOARDS, INDIA_SERVICES_BOARDS } from "./seeds-employers.js";
 import { LOCAL_BOARD_SEEDS } from "./seeds-local.js";
@@ -196,6 +196,7 @@ export function blankProfile(tenantId: string = DEFAULT_TENANT): Profile {
       remoteGeoOk: ["worldwide"],
       relocate: false,
       targetArchetypes: [],
+      feedSize: DEFAULT_FEED_SIZE,
     },
   };
 }

@@ -44,10 +44,10 @@ export interface SetupProgress {
 
 export async function setupProgress(repo: Repository, tenantId: string, now = Date.now()): Promise<SetupProgress> {
   await ensureTenant(repo, tenantId);
-  const [profileRow, evidence, postings, companies, searches, apps, config] = await Promise.all([
+  const [profileRow, evidence, activePostingsCount, companies, searches, apps, config] = await Promise.all([
     repo.getProfile(tenantId),
     repo.listEvidence(tenantId),
-    repo.listActivePostings(),
+    repo.countActivePostings(),
     repo.listCompanies(),
     repo.listSavedSearches(tenantId),
     repo.listApplications(tenantId),
@@ -76,7 +76,7 @@ export async function setupProgress(repo: Repository, tenantId: string, now = Da
     },
     {
       id: "sync",
-      done: postings.length > 0,
+      done: activePostingsCount > 0,
       title: "Fetch jobs",
       detail: "Pull roles from the boards in your discovery presets. The first sync takes a minute or two.",
       href: "/sources",
@@ -113,7 +113,7 @@ export async function setupProgress(repo: Repository, tenantId: string, now = Da
       evidence: evidence.length,
       skills: profile.prefs.stackProfile.length,
     },
-    corpus: { postings: postings.length, matches, lastSyncAt: lastPolled ? new Date(lastPolled).toISOString() : null, syncing: corpusSyncing() },
+    corpus: { postings: activePostingsCount, matches, lastSyncAt: lastPolled ? new Date(lastPolled).toISOString() : null, syncing: corpusSyncing() },
     searches: searches.length,
     applications: { total: apps.length, applied, dueFollowUps },
     model: { configured: !isOfflineProvider(llm), provider: llm.name },

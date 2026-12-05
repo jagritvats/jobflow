@@ -3,8 +3,22 @@
 import { useEffect, useState } from "react";
 import type { JobDetail } from "@jobflow/service";
 import { ageText, experienceText, locationText, payText, roleText, sourceText, STATUS_LABEL } from "@/lib/cardText";
+import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
 import { LOCAL_AGENT_GUIDE } from "@/lib/docs";
-import { Badge, Banner, Button, Icon, ScoreRing, btn } from "./ui";
+import { Badge, Banner, Button, Icon, ScoreRing, btn, type Tone } from "./ui";
+
+const RESUME_ACTION_LABEL: Record<"use_as_is" | "tailor" | "gap", string> = {
+  use_as_is: "apply as-is",
+  tailor: "worth tailoring",
+  gap: "skill gap",
+};
+
+function resumeActionTone(action?: "use_as_is" | "tailor" | "gap"): Tone {
+  if (action === "use_as_is") return "good";
+  if (action === "tailor") return "info";
+  if (action === "gap") return "warn";
+  return "accent";
+}
 
 const TIER3 = new Set(["naukri", "ambitionbox", "glassdoor", "linkedin"]);
 
@@ -46,10 +60,16 @@ export function JobView({ initial }: { initial: JobDetail }) {
   const c = job.card;
   const status = job.application?.status ?? null;
   const pay = payText(c);
+  const salaryLinks = pay?.estimate && c.comp ? buildSalaryLookupLinks(c, job.userYoe) : null;
   const exp = experienceText(c.experience);
   const gaps = job.apply.missing;
   const geoBad = c.location.remoteGeo === "us_only" || c.location.remoteGeo === "eu_only";
   const fillCommand = `pnpm jobflow apply ${c.id} --fill`;
+  const bestResume = c.bestResume;
+  const tailorHref = bestResume?.slug ? `/tailor/${c.id}?base=${encodeURIComponent(bestResume.slug)}` : `/tailor/${c.id}`;
+  const resumeScoreEntries = bestResume
+    ? Object.entries(bestResume.scores).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    : [];
 
   useEffect(() => {
     fetch("/api/jobs", { cache: "no-store" })
@@ -174,6 +194,14 @@ export function JobView({ initial }: { initial: JobDetail }) {
               posted {ageText(c.ageDays)}
             </Badge>
             <Badge tone={c.atsDirect ? "info" : "neutral"}>{sourceText(c)}</Badge>
+            {c.companyType && (
+              <Badge
+                tone={c.companyType === "startup" ? "accent" : "neutral"}
+                title={c.companyTypeReason ?? (c.companyType === "startup" ? "Startup employer" : "Corporate / enterprise employer")}
+              >
+                {c.companyType}
+              </Badge>
+            )}
             {TIER3.has(c.source) && <Badge tone="warn">found by your local agent</Badge>}
             {c.trust < 0.4 && (
               <Badge tone="warn" title="This listing has signs of being stale, re-posted, or from an agency">
@@ -185,16 +213,39 @@ export function JobView({ initial }: { initial: JobDetail }) {
           </div>
         </div>
         <div className="ux-actions">
-          <Button icon="bookmark" aria-pressed={bookmarked} onClick={toggleSave} title="Save it for later — it shows up in Applications as Saved">
-            {bookmarked ? "Saved" : "Save"}
-          </Button>
-          <a className={btn("secondary")} href={`/tailor/${c.id}`} title="Draft a résumé, cover letter or answers for this job — from your own material">
+          {job.apply.applyUrl ? (
+            <a
+              className={btn("primary")}
+              href={job.apply.applyUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open the company's career / application page in a new tab"
+            >
+              Apply ↗
+              <span className="sr-only"> (opens career page in a new tab)</span>
+            </a>
+          ) : (
+            <a className={btn("primary")} href="#apply">
+              Apply ↓
+            </a>
+          )}
+          {(!status || BEFORE_APPLY.has(status)) && (
+            <Button
+              variant="secondary"
+              icon="check"
+              onClick={() => setStatus("applied", "Marked as applied. Add a follow-up below so you don't lose track.")}
+              title="Record that you submitted your application for this role"
+            >
+              Mark applied
+            </Button>
+          )}
+          <a className={btn("secondary")} href={tailorHref} title="Draft a résumé, cover letter or answers for this job — from your own material">
             <Icon name="pencil" />
             Tailor
           </a>
-          <a className={btn("primary")} href="#apply">
-            Apply ↓
-          </a>
+          <Button icon="bookmark" aria-pressed={bookmarked} onClick={toggleSave} title="Save it for later — it shows up in Applications as Saved">
+            {bookmarked ? "Saved" : "Save"}
+          </Button>
           <span className="ux-status">
             {status ? (
               <label>
@@ -214,6 +265,74 @@ export function JobView({ initial }: { initial: JobDetail }) {
         </div>
         {c.applied && !status && <p className="hint">You already have an application for this role at {c.company} (another listing of it).</p>}
       </section>
+
+      {/* ── recommended résumé (multi-résumé mode) ── */}
+      {job.scored && bestResume && (
+        <section className="card-block ux-resume-rec" aria-label="Recommended résumé">
+          <div className="ux-resume-rec__head">
+            <div className="ux-resume-rec__title">
+              <h2>Recommended résumé</h2>
+              {bestResume.advice && (
+                <Badge tone={resumeActionTone(bestResume.advice.action)}>
+                  {RESUME_ACTION_LABEL[bestResume.advice.action]}
+                </Badge>
+              )}
+            </div>
+            <a className={btn("secondary", "sm")} href={tailorHref}>
+              <Icon name="pencil" size={14} />
+              Tailor {bestResume.slug} for this job
+            </a>
+          </div>
+          <p className="ux-resume-rec__summary">
+            {bestResume.advice?.summary ?? `Apply with ${bestResume.slug} (${bestResume.name})`}
+          </p>
+          {resumeScoreEntries.length > 0 && (
+            <div className="ux-resume-scores" aria-label="Score by base résumé">
+              {resumeScoreEntries.map(([slug, sc]) => {
+                const winner = slug === bestResume.slug;
+                return (
+                  <span key={slug} className="ux-resume-score-pill" data-best={winner || undefined}>
+                    <span>{slug}</span>
+                    <strong className="num">{sc}</strong>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          {bestResume.advice && (bestResume.advice.addableSkills.length > 0 || bestResume.advice.missingSkills.length > 0) && (
+            <dl className="ux-kv ux-resume-rec__skills">
+              {bestResume.advice.addableSkills.length > 0 && (
+                <>
+                  <dt>Can pull in</dt>
+                  <dd>
+                    <div className="match__skills">
+                      {bestResume.advice.addableSkills.map((s) => (
+                        <span className="match__skill match__skill--add" key={s} title="Present in your other résumés, Evidence Bank, or Knowledge Base">
+                          + {s}
+                        </span>
+                      ))}
+                    </div>
+                  </dd>
+                </>
+              )}
+              {bestResume.advice.missingSkills.length > 0 && (
+                <>
+                  <dt>Not in your material</dt>
+                  <dd>
+                    <div className="match__skills">
+                      {bestResume.advice.missingSkills.map((s) => (
+                        <span className="match__skill match__skill--gap" key={s} title="Not found in any of your résumés, Evidence Bank, or Knowledge Base">
+                          {s}
+                        </span>
+                      ))}
+                    </div>
+                  </dd>
+                </>
+              )}
+            </dl>
+          )}
+        </section>
+      )}
 
       {/* ── fit ── */}
       <section className="card-block ux-fit">
@@ -278,6 +397,22 @@ export function JobView({ initial }: { initial: JobDetail }) {
           </dl>
         )}
         {pay && (pay.estimate || c.comp?.rateDate || c.comp?.warning) && <p className="hint">Pay: {pay.title}</p>}
+        {salaryLinks && (
+          <p className="hint ux-pay-verify">
+            Verify pay:{" "}
+            <a href={salaryLinks.googleUrl} target="_blank" rel="noopener noreferrer" title={`Google: "${salaryLinks.query}"`}>
+              Google ↗
+            </a>
+            <span className="dot" aria-hidden="true"> · </span>
+            <a href={salaryLinks.levelsUrl} target="_blank" rel="noopener noreferrer">
+              Levels.fyi ↗
+            </a>
+            <span className="dot" aria-hidden="true"> · </span>
+            <a href={salaryLinks.altUrl} target="_blank" rel="noopener noreferrer">
+              {salaryLinks.altLabel} ↗
+            </a>
+          </p>
+        )}
       </section>
 
       {/* ── apply ── */}
@@ -308,16 +443,22 @@ export function JobView({ initial }: { initial: JobDetail }) {
               <li data-done={!gaps.includes("resume") && !gaps.includes("resumeFormat")}>
                 {job.apply.resume.exists && job.apply.resume.fileName ? (
                   <>
-                    Résumé: <code>{job.apply.resume.fileName}</code> ({job.apply.resume.source === "tailored" ? "tailored for this job" : "your base résumé"})
+                    Résumé: <code>{job.apply.resume.fileName}</code> (
+                    {job.apply.resume.source === "tailored"
+                      ? "tailored for this job"
+                      : job.apply.resume.source === "resume" && job.apply.resume.resumeSlug
+                        ? `base résumé: ${job.apply.resume.resumeSlug}`
+                        : "your base résumé"}
+                    )
                     {gaps.includes("resumeFormat") && (
                       <>
-                        {" "}— forms want PDF or Word: <a href={`/tailor/${c.id}`}>make a tailored PDF</a>
+                        {" "}— forms want PDF or Word: <a href={tailorHref}>make a tailored PDF</a>
                       </>
                     )}
                   </>
                 ) : (
                   <>
-                    {GAP_FIX.resume!.label} — <a href="/profile#resume">upload your résumé</a> or <a href={`/tailor/${c.id}`}>make a tailored PDF</a>
+                    {GAP_FIX.resume!.label} — <a href="/profile#resumes">upload your résumé</a> or <a href={tailorHref}>make a tailored PDF</a>
                   </>
                 )}
               </li>

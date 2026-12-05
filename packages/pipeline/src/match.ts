@@ -1,5 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { dedup, rankPostings, type Match, type Posting, type Profile } from "@jobflow/core";
+import {
+  buildCandidateSkillIndex,
+  dedup,
+  rankPostings,
+  recommendResume,
+  resumeEmbeddingText,
+  scorePostingMulti,
+  type Match,
+  type Posting,
+  type Profile,
+  type Resume,
+} from "@jobflow/core";
 import type { Repository } from "@jobflow/db";
 import { localEmbedder, type Embedder } from "./embedder.js";
 import { loadFxRates } from "./fx.js";
@@ -82,25 +93,95 @@ export async function rebuildMatches(
   const canonicalIds = new Set(canonicalByPostingId.values());
   const canonical: Posting[] = active.filter((p) => canonicalIds.has(p.id));
 
-  const { ranked, excluded } = rankPostings(canonical, profile);
+  // Load multi-résumé variants (if any) and ensure each has a matching-dim cached embedding
+  let resumes: Resume[] = await repo.listResumes(profile.tenantId);
+  if (resumes.length) {
+    const updated: Resume[] = [];
+    for (const r of resumes) {
+      if (!r.embedding || (dims && r.embedding.length !== dims)) {
+        const emb = await embedder(resumeEmbeddingText(r));
+        const saved = await repo.saveResume({ ...r, embedding: emb, updatedAt: new Date() });
+        updated.push(saved);
+      } else {
+        updated.push(r);
+      }
+    }
+    resumes = updated;
+  }
 
   const now = new Date();
-  const matches: Match[] = [...ranked, ...excluded].map((s) => ({
-    id: randomUUID(),
-    tenantId: profile.tenantId,
-    postingId: s.postingId,
-    score: s.score,
-    scoreBreakdown: s.breakdown,
-    rulePass: s.rulePass,
-    whyFit: s.flags.stack.note,
-    gap: null,
-    stackNote: s.flags.stack.note,
-    levelNote: s.flags.levelNote,
-    redFlags: s.flags.hardExclusionReason
-      ? [...s.flags.redFlags, s.flags.hardExclusionReason]
-      : s.flags.redFlags,
-    generatedAt: now,
-  }));
+  let matches: Match[];
+  let rankedCount: number;
+  let excludedCount: number;
+  let topPostingIds: string[];
+
+  if (resumes.length) {
+    const [evidence, kbDocs] = await Promise.all([
+      repo.listEvidence(profile.tenantId),
+      repo.listKnowledge(profile.tenantId),
+    ]);
+    const skillIndex = buildCandidateSkillIndex(resumes, evidence, kbDocs);
+    const scoredAll = canonical.map((p) => {
+      const multi = scorePostingMulti(p, profile, resumes);
+      const advice = multi.winningResume
+        ? recommendResume(p, multi.winningResume, resumes, multi.resumeScores, skillIndex)
+        : null;
+      return { multi, advice };
+    });
+    const ranked = scoredAll.filter((x) => x.multi.best.rulePass).sort((a, b) => b.multi.best.score - a.multi.best.score);
+    const excluded = scoredAll.filter((x) => !x.multi.best.rulePass);
+    rankedCount = ranked.length;
+    excludedCount = excluded.length;
+    topPostingIds = ranked.slice(0, 30).map((x) => x.multi.best.postingId);
+    matches = [...ranked, ...excluded].map(({ multi, advice }) => {
+      const s = multi.best;
+      return {
+        id: randomUUID(),
+        tenantId: profile.tenantId,
+        postingId: s.postingId,
+        score: s.score,
+        scoreBreakdown: s.breakdown,
+        rulePass: s.rulePass,
+        whyFit: s.flags.stack.note,
+        gap: null,
+        stackNote: s.flags.stack.note,
+        levelNote: s.flags.levelNote,
+        redFlags: s.flags.hardExclusionReason
+          ? [...s.flags.redFlags, s.flags.hardExclusionReason]
+          : s.flags.redFlags,
+        resumeId: multi.winningResume?.id ?? null,
+        resumeSlug: multi.winningResume?.slug ?? null,
+        resumeScores: Object.keys(multi.resumeScores).length ? multi.resumeScores : null,
+        resumeAdvice: advice,
+        generatedAt: now,
+      };
+    });
+  } else {
+    const { ranked, excluded } = rankPostings(canonical, profile);
+    rankedCount = ranked.length;
+    excludedCount = excluded.length;
+    topPostingIds = ranked.slice(0, 30).map((r) => r.postingId);
+    matches = [...ranked, ...excluded].map((s) => ({
+      id: randomUUID(),
+      tenantId: profile.tenantId,
+      postingId: s.postingId,
+      score: s.score,
+      scoreBreakdown: s.breakdown,
+      rulePass: s.rulePass,
+      whyFit: s.flags.stack.note,
+      gap: null,
+      stackNote: s.flags.stack.note,
+      levelNote: s.flags.levelNote,
+      redFlags: s.flags.hardExclusionReason
+        ? [...s.flags.redFlags, s.flags.hardExclusionReason]
+        : s.flags.redFlags,
+      resumeId: null,
+      resumeSlug: null,
+      resumeScores: null,
+      resumeAdvice: null,
+      generatedAt: now,
+    }));
+  }
 
   const byId = new Map(canonical.map((p) => [p.id, p]));
   const top = opts.narrator?.top ?? DEFAULT_NARRATE_TOP;
@@ -110,9 +191,9 @@ export async function rebuildMatches(
 
   return {
     scored: canonical.length,
-    ranked: ranked.length,
-    excluded: excluded.length,
-    topPostingIds: ranked.slice(0, 30).map((r) => r.postingId),
+    ranked: rankedCount,
+    excluded: excludedCount,
+    topPostingIds,
     narrated: n.narrated,
     narratedFresh: n.fresh,
   };
@@ -161,6 +242,7 @@ ${posting.jdText}`)}`);
           id: randomUUID(),
           tenantId: profile.tenantId,
           postingId: posting.id,
+          baseResumeId: m.resumeId ?? null,
           kind: "rerank",
           prompt: "",
           content: JSON.stringify(narrative),

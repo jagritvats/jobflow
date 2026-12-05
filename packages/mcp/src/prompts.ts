@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { GetPromptResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { HONEST_VOICE, candidateBlock, evidenceBlock, jdBlock } from "@jobflow/llm";
+import { projectProfileForResume, type Resume } from "@jobflow/core";
+import { HONEST_VOICE, candidateBlock, evidenceBlock, jdBlock, knowledgeBlock } from "@jobflow/llm";
 import { isOnboarded, loadProfile } from "@jobflow/pipeline";
-import { findSearch, getFeed } from "@jobflow/service";
+import { draftKnowledge, findSearch, getFeed, listResumes, resolveResumeVariant } from "@jobflow/service";
 import { jobLines, summarize } from "./dto.js";
 import { ToolError, findPosting, type TransientResults } from "./refs.js";
 import type { JobflowMcpContext } from "./server.js";
@@ -51,10 +52,11 @@ export function registerPrompts(server: McpServer, ctx: JobflowMcpContext, trans
     {
       title: "Tailor an application (grounded)",
       description:
-        "Write a résumé / cover letter / answer for one job with YOUR model, under JobFlow's grounding rules: the HONEST_VOICE rules, the candidate's own material (base résumé, skills, Evidence Bank) and the role's requirements. Rephrase, reorder and trim the candidate's material — never extend it.",
+        "Write a résumé / cover letter / answer for one job with YOUR model, under JobFlow's grounding rules: the HONEST_VOICE rules, the candidate's own material (base résumé, skills, Evidence Bank, knowledge base) and the role's requirements. Rephrase, reorder and trim the candidate's material — never extend it.",
       argsSchema: {
         jobId: z.string().describe("posting id (or unique prefix) from list_jobs / search_jobs"),
         kind: z.string().optional().describe(`one of: ${TAILOR_KINDS.join(", ")} (default resume_md)`),
+        base_resume: z.string().optional().describe("optional base résumé slug or id (defaults to the job's winning résumé, else default résumé)"),
         question: z.string().optional().describe("for kind=answer: the application question"),
       },
     },
@@ -66,29 +68,52 @@ export function registerPrompts(server: McpServer, ctx: JobflowMcpContext, trans
         const profile = await loadProfile(repo, ctx.tenantId);
         if (!isOnboarded(profile)) throw new ToolError("The user's profile isn't set up — there is no material to ground anything in. They run `jobflow init` first.");
         const { posting } = await findPosting(repo, ctx.tenantId, transient, args.jobId);
-        const evidence = await repo.listEvidence(ctx.tenantId);
-        const match = (await repo.listMatchesForPostings(ctx.tenantId, [posting.id]).catch(() => []))[0] ?? null;
+        const [evidence, allKnowledge, matchList, resumes] = await Promise.all([
+          repo.listEvidence(ctx.tenantId),
+          repo.listKnowledge(ctx.tenantId),
+          repo.listMatchesForPostings(ctx.tenantId, [posting.id]).catch(() => []),
+          listResumes(repo, ctx.tenantId),
+        ]);
+        const knowledge = draftKnowledge(allKnowledge, posting, kind === "answer" ? (args.question ?? "") : "");
+        const match = matchList[0] ?? null;
+        let baseResume: Resume | null = null;
+        if (args.base_resume?.trim()) {
+          baseResume = await resolveResumeVariant(repo, ctx.tenantId, args.base_resume);
+          if (!baseResume) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "Check available résumés in the jobflow://profile resource.");
+        } else if (resumes.length) {
+          baseResume =
+            (match?.resumeId ? resumes.find((r) => r.id === match.resumeId) : undefined) ??
+            resumes.find((r) => r.isDefault) ??
+            resumes[0] ??
+            null;
+        }
+        const effectiveProfile = baseResume ? projectProfileForResume(profile, baseResume) : profile;
         const must = posting.requirements.filter((r) => r.strength === "must_have").map((r) => r.skill);
         const nice = posting.requirements.filter((r) => r.strength !== "must_have").map((r) => r.skill);
         const notes = [
+          match?.resumeAdvice?.summary ? `- résumé advice: ${match.resumeAdvice.summary}` : null,
+          match?.resumeAdvice?.addableSkills.length ? `- skills you can pull in from other résumés/evidence/KB: ${match.resumeAdvice.addableSkills.join(", ")}` : null,
+          match?.resumeAdvice?.missingSkills.length ? `- genuine gaps (not in candidate's material — do not claim): ${match.resumeAdvice.missingSkills.join(", ")}` : null,
           match?.stackNote ? `- stack fit: ${match.stackNote}` : null,
           match?.levelNote ? `- level: ${match.levelNote}` : null,
           ...(match?.redFlags ?? []).map((f) => `- watch: ${f}`),
         ].filter(Boolean);
-        const latex = kind === "resume_latex" && profile.resumeLatex.trim() ? `\nTHE CANDIDATE'S LATEX RÉSUMÉ (rewrite only its body):\n${profile.resumeLatex.slice(0, 20_000)}\n` : "";
+        const latex = kind === "resume_latex" && effectiveProfile.resumeLatex.trim() ? `\nTHE CANDIDATE'S LATEX RÉSUMÉ (rewrite only its body):\n${effectiveProfile.resumeLatex.slice(0, 20_000)}\n` : "";
 
         const text = [
           `You are drafting a ${LABEL[kind]} for the candidate below, for the role below. Write it yourself, but follow JobFlow's grounding rules exactly — they are the same rules JobFlow's own generators run under.`,
           "",
           "RULES (apply to every line you write):",
           HONEST_VOICE,
-          "- Your job is to rephrase, reorder and trim the candidate's own material — never to extend it. If the role asks for something the material doesn't show, do not claim it: list it under \"Gaps\" after the draft.",
+          "- Your job is to rephrase, reorder and trim the candidate's own material — never to extend it. You may bring in work from their KNOWLEDGE BASE or EVIDENCE BANK that fits the role better, under the job or project it belongs to, dropping weaker lines so the length doesn't grow. If the role asks for something the material doesn't show, do not claim it: list it under \"Gaps\" after the draft.",
           "- Use only the material below. Don't add anything you know or assume about the candidate or the company from elsewhere.",
           "",
-          candidateBlock(profile) || "CANDIDATE MATERIAL: (none — say so instead of writing anything)",
+          baseResume ? `BASE RÉSUMÉ SELECTED: ${baseResume.name} (slug: ${baseResume.slug}, category: ${baseResume.category})` : "",
+          candidateBlock(effectiveProfile) || "CANDIDATE MATERIAL: (none — say so instead of writing anything)",
           "",
           "EVIDENCE BANK (extra project detail — citeable as [E1], [E2], …):",
           evidenceBlock(evidence),
+          knowledgeBlock(knowledge),
           latex,
           jdBlock(posting),
           must.length ? `MUST-HAVES: ${must.join(", ")}` : "",

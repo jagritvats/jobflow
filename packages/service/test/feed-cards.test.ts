@@ -149,3 +149,66 @@ describe("the offline demo corpus reads cleanly", () => {
     }
   });
 });
+
+describe("feed pay metadata, numeric comp fields, and payCurrency", () => {
+  async function seedWithSalary(repo: InMemoryRepository, company: string, location: string, salaryRaw: string | null, i: number) {
+    const slug = company.toLowerCase().replace(/[^a-z]+/g, "");
+    const co = await repo.upsertCompany({ name: company, nameNorm: normCompany(company), atsType: "greenhouse", atsSlug: slug });
+    const raw: RawPosting = {
+      source: "greenhouse", tier: "tier1", atsType: "greenhouse", atsJobId: `pay-${i}`, companyName: co.name,
+      companySlug: slug, title: "Backend Engineer", jdText: JD, jdHtml: null, locationRaw: location, applyUrl: `https://example.com/${slug}/${i}`,
+      salaryRaw, postedAt: new Date(), fetchedAt: new Date(), raw: {},
+    };
+    return repo.upsertPosting(await toNewPosting(normalizePosting(raw), co.id, co.name, embed));
+  }
+
+  it("populates FeedCard.payCurrency, payCurrencySource, numeric comp fields, and FeedData.pay (ranked + browse)", async () => {
+    const repo = new InMemoryRepository();
+    const browseTenant = await repo.createTenant({ name: "browse" });
+    const rankedTenant = await repo.createTenant({ name: "ranked" });
+    await seedWithSalary(repo, "Example US Pay", "San Francisco, CA", "$160,000 - $200,000 / year", 1);
+    await seedWithSalary(repo, "Example IN Pay", "Bengaluru, India", "₹30L - ₹45L per annum", 2);
+    await seedWithSalary(repo, "Example Berlin Unpriced", "Berlin, Germany", null, 3);
+    await seedWithSalary(repo, "Example Pune Unpriced", "Pune, India", null, 4);
+
+    // Browse feed (before onboarding)
+    const browse = await getFeed(repo, browseTenant.id, { bootstrap: false });
+    expect(browse.stats.mode).toBe("browse");
+    expect(browse.pay.period).toBe("year");
+    expect(browse.pay.floorCurrency).toMatch(/^[A-Z]{3}$/);
+    expect(browse.pay.fx.asOf).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(browse.pay.fx.perUsd.USD).toBe(1);
+    expect(browse.pay.fx.perUsd.INR).toBeGreaterThan(0);
+
+    // Ranked feed (sample persona lives in India, INR display/floor)
+    await loadSampleProfile(repo, rankedTenant.id);
+    await rankTenant(repo, rankedTenant.id);
+    const ranked = await getFeed(repo, rankedTenant.id, { bootstrap: false });
+    expect(ranked.stats.mode).toBe("ranked");
+    expect(ranked.pay.displayCurrency).toBe("INR");
+    expect(ranked.pay.floorCurrency).toBe("INR");
+    expect(ranked.pay.period).toBe("year");
+    expect(ranked.pay.fx.perUsd.USD).toBe(1);
+
+    const byCo = (name: string) => ranked.cards.find((c) => c.company === name)!;
+    const us = byCo("Example US Pay");
+    expect(us.payCurrency).toBe("USD");
+    expect(us.payCurrencySource).toBe("stated");
+    expect(us.comp).toMatchObject({ currency: "USD", min: 160_000, max: 200_000, period: "year", estimate: false });
+
+    const ind = byCo("Example IN Pay");
+    expect(ind.payCurrency).toBe("INR");
+    expect(ind.payCurrencySource).toBe("stated");
+    expect(ind.comp).toMatchObject({ currency: "INR", min: 3_000_000, max: 4_500_000, period: "year", estimate: false });
+
+    const de = byCo("Example Berlin Unpriced");
+    expect(de.payCurrency).toBe("EUR");
+    expect(de.payCurrencySource).toBe("location");
+    expect(de.comp).toBeNull();
+
+    const pune = byCo("Example Pune Unpriced");
+    expect(pune.payCurrency).toBe("INR");
+    expect(pune.payCurrencySource).toBe("location");
+    expect(pune.comp).toBeNull();
+  });
+});

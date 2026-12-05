@@ -16,3 +16,4 @@ export * from "./jobs.js";
 export * from "./jobs-runner.js";
 export * from "./sync.js";
 export * from "./sync-progress.js";
+export * from "./resumes.js";

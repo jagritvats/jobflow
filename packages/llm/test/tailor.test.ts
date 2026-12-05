@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Profile, latexBodyIssues, splitLatexDocument, type Evidence, type Posting } from "@jobflow/core";
+import { Profile, latexBodyIssues, selectKnowledge, splitLatexDocument, type Evidence, type Posting } from "@jobflow/core";
 import {
   ProviderError,
   createProvider,
@@ -185,7 +185,7 @@ describe("tailorResumeMarkdown", () => {
     expect(p).toContain("I like reliable systems.");
     expect(p).toContain("Distributed systems in production");
     expect(p).not.toMatch(/<h3>/);
-    expect(llm.last!.system).toMatch(/base résumé, the Evidence Bank, and their declared skills/);
+    expect(llm.last!.system).toMatch(/base résumé, the Evidence Bank, their knowledge base notes, and their declared skills/);
   });
 
   it("throws when the reply isn't a résumé", async () => {
@@ -276,5 +276,44 @@ describe("providers", () => {
     const llm = createProvider({ provider: "anthropic", apiKey: "k" });
     await expect(llm.complete({ prompt: "x", requireComplete: true, maxTokens: 10 })).rejects.toThrow(/output limit/);
     await expect(llm.complete({ prompt: "x", maxTokens: 10 })).resolves.toBe("\\section{Exp");
+  });
+});
+
+describe("knowledge base in drafts", () => {
+  const kb = (over: Record<string, unknown> = {}) => ({
+    id: "00000000-0000-4000-8000-0000000000a1",
+    tenantId: "00000000-0000-4000-8000-000000000002",
+    title: "Experience",
+    body: "",
+    tags: [],
+    kind: "notes" as const,
+    enabled: true,
+    sourceKey: null,
+    updatedAt: new Date(),
+    ...over,
+  });
+
+  it("sends the wording rules whole and the job-relevant notes, and lets the tailor swap work in", async () => {
+    const docs = [
+      kb({ body: "## Streaming\nRan the Kafka consumer fleet for settlements, 40k msg/s.\n\n## Hobbies\nWatercolour painting on weekends." }),
+      kb({ id: "00000000-0000-4000-8000-0000000000a2", title: "Wording rules", kind: "rules" as const, body: '- Say "owned", never "main engineer".' }),
+    ];
+    const knowledge = selectKnowledge(docs, { skills: posting.jdSkills, text: posting.title }, { budgetChars: 80 });
+    const llm = stub("# Asha Rao\n## Experience\n- Built pipelines");
+    await tailorResumeMarkdown(llm, profile(), evidence, posting, [], knowledge);
+    const p = llm.last!.prompt;
+    expect(p).toContain("CANDIDATE'S WORDING RULES");
+    expect(p).toContain('never "main engineer"');
+    expect(p).toContain("[K1] Experience › Streaming");
+    expect(p).toContain("40k msg/s");
+    expect(p).not.toContain("Watercolour"); // off-topic chunk left out under the budget
+    expect(p).toMatch(/bring in work from the KNOWLEDGE BASE or the EVIDENCE BANK/);
+  });
+
+  it("adds nothing when there is no knowledge base", async () => {
+    const llm = stub("# Asha Rao\n## Experience\n- Built pipelines");
+    await tailorResumeMarkdown(llm, profile(), evidence, posting);
+    expect(llm.last!.prompt).not.toContain("KNOWLEDGE BASE (");
+    expect(llm.last!.prompt).not.toContain("WORDING RULES");
   });
 });

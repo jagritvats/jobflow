@@ -1,13 +1,13 @@
-import { jdForPrompt, latexToText, type ConnectedContext, type Evidence, type Posting, type Profile } from "@jobflow/core";
+import { jdForPrompt, latexToText, type ConnectedContext, type Evidence, type KnowledgeSelection, type Posting, type Profile } from "@jobflow/core";
 
 /**
  * The honest-voice constraint (§0.5, §4) — the direct fix for the Cartesia failure
  * mode where generation drifted into products you didn't know and tryhard framing.
  * Baked into every generation system prompt. The candidate's own material — base
- * résumé, Evidence Bank, declared skills — is the only thing a claim may rest on.
+ * résumé, Evidence Bank, knowledge base, declared skills — is the only thing a claim may rest on.
  */
 export const HONEST_VOICE = `You write in the candidate's real voice. Hard rules:
-- Ground EVERY claim in the candidate's own material: their base résumé, the Evidence Bank, and their declared skills. If it isn't there, do not say it.
+- Ground EVERY claim in the candidate's own material: their base résumé, the Evidence Bank, their knowledge base notes, and their declared skills. If it isn't there, do not say it.
 - You may rephrase, reorder, merge, and trim their claims to fit the role. Never add employers, titles, dates, metrics, technologies, or outcomes they didn't state, and keep every number exactly as given.
 - Never name-drop technologies, products, or companies the candidate hasn't actually used.
 - No performative or "tryhard" framing, no buzzword stacking, no inflated superlatives.
@@ -80,6 +80,32 @@ export function connectedContextBlock(contexts: ConnectedContext[]): string {
     `draw on it, but ground specific claims in the candidate's material):\n` +
     blocks.join("\n\n")
   );
+}
+
+/**
+ * The knowledge base selection for a prompt (invariant #3): the candidate's wording rules,
+ * to follow exactly, and the job-relevant chunks of their own notes, citeable like the
+ * Evidence Bank. Returns "" when there is nothing.
+ */
+export function knowledgeBlock(k: KnowledgeSelection | null | undefined): string {
+  if (!k) return "";
+  const NL = "\n";
+  const parts: string[] = [];
+  if (k.rules.length) {
+    parts.push(
+      "CANDIDATE'S WORDING RULES (their own decisions — follow every one exactly; they override your phrasing, never the honesty rules):" +
+        NL +
+        k.rules.map((d) => `[${d.title}]${NL}${d.body.trim()}`).join(NL + NL),
+    );
+  }
+  if (k.chunks.length) {
+    parts.push(
+      "KNOWLEDGE BASE (the candidate's own notes, the chunks relevant to this target — citeable ground truth like the Evidence Bank; use only what they state, numbers exactly as written):" +
+        NL +
+        k.chunks.map((c, i) => `[K${i + 1}] ${c.title}${c.heading ? ` › ${c.heading}` : ""}${NL}${c.text.trim()}`).join(NL + NL),
+    );
+  }
+  return parts.length ? NL + parts.join(NL + NL) : "";
 }
 
 /** Render the Evidence Bank as a compact, citeable block for grounding. */

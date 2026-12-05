@@ -14,7 +14,22 @@ import {
   type LlmProvider,
   type ResumeVariants,
 } from "@jobflow/llm";
-import type { ConnectedContext, Evidence, Generation, GenerationKind, Posting, Profile, TenantConfig } from "@jobflow/core";
+import {
+  lintResume,
+  projectProfileForResume,
+  selectKnowledge,
+  type ConnectedContext,
+  type Evidence,
+  type Generation,
+  type GenerationKind,
+  type KnowledgeDoc,
+  type KnowledgeSelection,
+  type Posting,
+  type Profile,
+  type Resume,
+  type ResumeLintResult,
+  type TenantConfig,
+} from "@jobflow/core";
 import { ensureTenant } from "./tenant.js";
 
 /**
@@ -25,7 +40,7 @@ import { ensureTenant } from "./tenant.js";
  */
 
 /** Bump when the generators/prompts change, so drafts made by the old ones read as stale. */
-export const PROMPT_VERSION = 2;
+export const PROMPT_VERSION = 3; // 3: knowledge base + wording rules in every draft; tailors may swap in KB/evidence work
 
 /** kinds the tailoring UI drafts — "rerank" is the ranker's cached match write-up, not a draft */
 export type DraftKind = Exclude<GenerationKind, "rerank">;
@@ -44,6 +59,8 @@ export const KIND_QUESTION: Record<Exclude<DraftKind, "answer" | DocKind>, strin
 export interface GenerateInput {
   postingId?: string | null;
   kind: DraftKind;
+  /** optional base résumé id or slug (defaults to this job's winning résumé, else default résumé, else profile.masterResume). */
+  baseResume?: string | null;
   /** free-form question (only for kind='answer'); otherwise the canonical one is used. */
   question?: string;
   /** cover letter only: the candidate's own "why this company" note. */
@@ -53,6 +70,8 @@ export interface GenerateInput {
 
 export interface GenerationDTO {
   postingId: string | null;
+  baseResumeId: string | null;
+  baseResumeSlug: string | null;
   kind: GenerationKind;
   prompt: string;
   /** for kind='resume', the parsed variants; otherwise null. */
@@ -70,6 +89,8 @@ export interface GenerationDTO {
   stale: boolean;
   /** non-fatal notes from this generation (only on a fresh draft). */
   warnings: string[];
+  /** 1-page / bullet-length / keyword-coverage lint for résumé documents, else null */
+  lint: ResumeLintResult | null;
   cached: boolean;
   createdAt: string;
 }
@@ -77,24 +98,45 @@ export interface GenerationDTO {
 /** Everything a draft depends on, loaded once per request. */
 interface Inputs {
   profile: Profile;
+  baseResume: Resume | null;
+  resumesById: Map<string, Resume>;
   evidence: Evidence[];
   contexts: ConnectedContext[];
+  knowledge: KnowledgeDoc[];
   config: TenantConfig | null;
   posting: Posting | null;
   llm: LlmProvider;
 }
 
-async function loadInputs(repo: Repository, tenantId: string, postingId: string | null): Promise<Inputs> {
-  const [profile, evidence, config, contexts, posting] = await Promise.all([
+async function loadInputs(
+  repo: Repository,
+  tenantId: string,
+  postingId: string | null,
+  baseResumeRef?: string | null,
+): Promise<Inputs> {
+  const [rawProfile, resumes, evidence, config, contexts, knowledge, posting, matchList] = await Promise.all([
     repo.getProfile(tenantId).then((p) => p ?? blankProfile(tenantId)),
+    repo.listResumes(tenantId),
     repo.listEvidence(tenantId),
     repo.getConfig(tenantId),
     repo.listContexts(tenantId),
+    repo.listKnowledge(tenantId),
     postingId ? repo.getPosting(postingId) : Promise.resolve(null),
+    postingId ? repo.listMatchesForPostings(tenantId, [postingId]) : Promise.resolve([]),
   ]);
   if (postingId && !posting) throw new ProviderError("That posting no longer exists.", postingId, 404);
+  const resumesById = new Map(resumes.map((r) => [r.id, r]));
+  let baseResume: Resume | null = null;
+  if (baseResumeRef?.trim()) {
+    const q = baseResumeRef.trim().toLowerCase();
+    baseResume = resumes.find((r) => r.id === baseResumeRef.trim() || r.slug.toLowerCase() === q) ?? null;
+  } else if (resumes.length) {
+    const winId = matchList[0]?.resumeId ?? null;
+    baseResume = (winId ? resumesById.get(winId) : null) ?? resumes.find((r) => r.isDefault) ?? resumes[0] ?? null;
+  }
+  const profile = baseResume ? projectProfileForResume(rawProfile, baseResume) : rawProfile;
   const llm = tenantProvider(config);
-  return { profile, evidence, contexts, config, posting, llm };
+  return { profile, baseResume, resumesById, evidence, contexts, knowledge, config, posting, llm };
 }
 
 /**
@@ -126,10 +168,11 @@ function slotPrompt(kind: DraftKind, question?: string): string {
 }
 
 /** Stable fingerprint of everything the draft depends on (§ cache invalidation). */
-function inputHash({ profile, evidence, contexts, config, posting, llm }: Inputs, kind: GenerationKind, prompt: string, note: string): string {
+function inputHash({ profile, baseResume, evidence, contexts, knowledge, config, posting, llm }: Inputs, kind: GenerationKind, prompt: string, note: string): string {
   const { resumePath: _file, ...contact } = profile.prefs.contact;
   const payload = JSON.stringify({
     v: PROMPT_VERSION,
+    baseResumeId: baseResume?.id ?? null,
     resume: profile.masterResume,
     latex: profile.resumeLatex,
     about: profile.aboutText,
@@ -141,6 +184,11 @@ function inputHash({ profile, evidence, contexts, config, posting, llm }: Inputs
     contexts: contexts
       .filter((c) => c.enabled)
       .map((c) => `${c.source}:${new Date(c.syncedAt as string | Date).getTime()}:${c.content.length}`)
+      .sort(),
+    // any edit to an enabled doc marks drafts stale (the selection is a pure function of these)
+    knowledge: knowledge
+      .filter((d) => d.enabled)
+      .map((d) => `${d.id}:${d.kind}:${createHash("sha256").update(JSON.stringify([d.title, d.body])).digest("hex").slice(0, 16)}`)
       .sort(),
     posting: posting ? { t: posting.title, s: [...posting.jdSkills].sort(), jd: posting.jdText } : null,
     kind,
@@ -170,16 +218,26 @@ function safeVariants(content: string): ResumeVariants | null {
   }
 }
 
-function toDTO(g: Generation, extra: { cached: boolean; stale: boolean; warnings?: string[] }): GenerationDTO {
+function toDTO(
+  g: Generation,
+  extra: { cached: boolean; stale: boolean; warnings?: string[]; baseResumeSlug?: string | null; jdSkills?: readonly string[] },
+): GenerationDTO {
   const edited = g.model.endsWith(EDITED);
   const model = edited ? g.model.slice(0, -EDITED.length) : g.model;
   const letter = g.kind === "cover_letter" ? parseLetter(g.content) : null;
+  const text = g.kind === "resume" ? "" : letter ? letter.text : g.content;
+  const lint =
+    (g.kind === "resume_md" || g.kind === "resume_latex") && text.trim()
+      ? lintResume(text, { jdSkills: extra.jdSkills })
+      : null;
   return {
     postingId: g.postingId,
+    baseResumeId: g.baseResumeId ?? null,
+    baseResumeSlug: extra.baseResumeSlug ?? null,
     kind: g.kind,
     prompt: g.prompt,
     variants: g.kind === "resume" ? safeVariants(g.content) : null,
-    text: g.kind === "resume" ? "" : letter ? letter.text : g.content,
+    text,
     note: letter?.note ?? "",
     model,
     // "echo" rows predate the builtin label — they were deterministic too
@@ -187,6 +245,7 @@ function toDTO(g: Generation, extra: { cached: boolean; stale: boolean; warnings
     edited,
     stale: extra.stale,
     warnings: extra.warnings ?? [],
+    lint,
     cached: extra.cached,
     createdAt: new Date(g.createdAt as string | Date).toISOString(),
   };
@@ -201,15 +260,20 @@ function isEchoJunk(g: Generation): boolean {
 export async function generateTailored(repo: Repository, tenantId: string, input: GenerateInput): Promise<GenerationDTO> {
   await ensureTenant(repo, tenantId);
   const postingId = input.postingId ?? null;
-  const inp = await loadInputs(repo, tenantId, postingId);
+  const inp = await loadInputs(repo, tenantId, postingId, input.baseResume);
   const prompt = slotPrompt(input.kind, input.question);
   const note = input.kind === "cover_letter" ? (input.note ?? "").trim() : "";
   const hash = inputHash(inp, input.kind, prompt, note);
+  const baseResumeSlug = inp.baseResume?.slug ?? null;
+  const jdSkills = inp.posting?.jdSkills;
 
   // cache hit: the slot exists and its inputs haven't changed
   if (!input.force) {
     const existing = await repo.getGeneration(tenantId, postingId, input.kind, prompt);
-    if (existing && existing.inputHash === hash && !isEchoJunk(existing)) return toDTO(existing, { cached: true, stale: false });
+    if (existing && existing.inputHash === hash && !isEchoJunk(existing)) {
+      const slug = existing.baseResumeId ? (inp.resumesById.get(existing.baseResumeId)?.slug ?? baseResumeSlug) : null;
+      return toDTO(existing, { cached: true, stale: false, baseResumeSlug: slug, jdSkills });
+    }
   }
 
   const out = await runGenerator(input.kind, prompt, note, inp);
@@ -217,6 +281,7 @@ export async function generateTailored(repo: Repository, tenantId: string, input
     id: randomUUID(),
     tenantId: tenantId,
     postingId,
+    baseResumeId: inp.baseResume?.id ?? null,
     kind: input.kind,
     prompt,
     content: out.content,
@@ -224,7 +289,12 @@ export async function generateTailored(repo: Repository, tenantId: string, input
     inputHash: hash,
     createdAt: new Date(),
   });
-  return toDTO(saved, { cached: false, stale: false, warnings: out.warnings });
+  return toDTO(saved, { cached: false, stale: false, warnings: out.warnings, baseResumeSlug, jdSkills });
+}
+
+/** What a draft gets from the knowledge base: chunks matched to the role (or the question). */
+export function draftKnowledge(docs: KnowledgeDoc[], posting: Posting | null, question: string): KnowledgeSelection {
+  return selectKnowledge(docs, posting ? { skills: posting.jdSkills, text: `${posting.title} ${question}` } : { skills: [], text: question });
 }
 
 const NEEDS_MODEL =
@@ -234,31 +304,32 @@ async function runGenerator(
   kind: DraftKind,
   prompt: string,
   note: string,
-  { llm, profile, evidence, posting, contexts }: Inputs,
+  { llm, profile, evidence, posting, contexts, knowledge: docs }: Inputs,
 ): Promise<{ content: string; source: "llm" | "builtin"; warnings: string[] }> {
   const offline = isOfflineProvider(llm);
+  const knowledge = draftKnowledge(docs, posting, prompt);
   if (DOC_KINDS.includes(kind) && !posting) throw new ProviderError("Tailoring needs a posting.", kind, 400);
   if (kind === "resume") {
-    const variants = await tailorResume(llm, profile, evidence, posting!, contexts);
+    const variants = await tailorResume(llm, profile, evidence, posting!, contexts, knowledge);
     return { content: JSON.stringify(variants), source: offline ? "builtin" : "llm", warnings: [] };
   }
   if (kind === "resume_latex" || kind === "resume_md") {
     const gen = kind === "resume_latex" ? tailorResumeLatex : tailorResumeMarkdown;
-    const doc = await gen(llm, profile, evidence, posting!, contexts);
+    const doc = await gen(llm, profile, evidence, posting!, contexts, knowledge);
     return { content: doc.text, source: doc.source, warnings: doc.warnings };
   }
   // prose: the echo stub would only parrot the prompt back — refuse rather than save
   // something that could end up typed into a real application form
   if (offline) throw new ProviderError(NEEDS_MODEL, "", 400);
   if (kind === "cover_letter") {
-    const text = await writeCoverLetter(llm, profile, evidence, posting!, contexts, note);
+    const text = await writeCoverLetter(llm, profile, evidence, posting!, contexts, note, knowledge);
     return { content: JSON.stringify({ text, note }), source: "llm", warnings: [] };
   }
   // posting-specific questions go through answerQuestion; generic ones through answerGeneric
   const text =
     posting && kind !== "about_blurb"
-      ? await answerQuestion(llm, profile, evidence, posting, prompt, contexts)
-      : await answerGeneric(llm, profile, evidence, prompt, contexts);
+      ? await answerQuestion(llm, profile, evidence, posting, prompt, contexts, knowledge)
+      : await answerGeneric(llm, profile, evidence, prompt, contexts, knowledge);
   return { content: text, source: "llm", warnings: [] };
 }
 
@@ -284,12 +355,16 @@ export async function listTailored(repo: Repository, tenantId: string, postingId
   await ensureTenant(repo, tenantId);
   const rows = (await repo.listGenerations(tenantId, postingId)).filter((g) => g.kind !== "rerank" && !isEchoJunk(g));
   const inp = typeof postingId === "string" ? await loadInputs(repo, tenantId, postingId).catch(() => null) : null;
-  return rows.map((g) =>
-    toDTO(g, {
+  const resumesById = inp?.resumesById ?? new Map((await repo.listResumes(tenantId)).map((r) => [r.id, r]));
+  return rows.map((g) => {
+    const slug = g.baseResumeId ? (resumesById.get(g.baseResumeId)?.slug ?? null) : null;
+    return toDTO(g, {
       cached: true,
+      baseResumeSlug: slug,
+      jdSkills: inp?.posting?.jdSkills,
       stale: inp ? inputHash(inp, g.kind, g.prompt, g.kind === "cover_letter" ? parseLetter(g.content).note : "") !== g.inputHash : false,
-    }),
-  );
+    });
+  });
 }
 
 /** Force-refresh: drop cached drafts (all, or one posting's). */

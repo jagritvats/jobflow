@@ -1,6 +1,7 @@
 import { getFeed } from "@/lib/feed";
 import { pageAuth } from "@/lib/auth";
 import { getRepo } from "@/lib/repo";
+import { parseInitialFilters } from "@/lib/feedFilters";
 import { setupProgress } from "@jobflow/service";
 import { FeedView } from "@/components/FeedView";
 
@@ -8,24 +9,40 @@ import { FeedView } from "@/components/FeedView";
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
-export default async function Page({ searchParams }: { searchParams: Promise<{ view?: string; search?: string }> }) {
-  const auth = await pageAuth("/");
-  const repo = await getRepo();
+interface PageSearchParams {
+  view?: string;
+  search?: string;
+  cur?: string;
+  minPay?: string;
+  payCur?: string;
+  stated?: string;
+  priced?: string;
+  res?: string;
+  act?: string;
+  co?: string;
+}
+
+export default async function Page({ searchParams }: { searchParams: Promise<PageSearchParams> }) {
+  const [auth, repo, sp] = await Promise.all([pageAuth("/"), getRepo(), searchParams]);
   // `?view=<saved search id>` (or the older `?search=`) opens Jobs on that saved-search tab
-  const sp = await searchParams;
   const viewId = sp.view ?? sp.search ?? null;
-  const searches = (await repo.listSavedSearches(auth.tenantId)).filter((s) => s.asView);
+  const initialFilters = parseInitialFilters(sp as Record<string, string | undefined>);
+  const [allSearches, data, progress] = await Promise.all([
+    repo.listSavedSearches(auth.tenantId),
+    getFeed(auth.tenantId),
+    setupProgress(repo, auth.tenantId),
+  ]);
+  const searches = allSearches.filter((s) => s.asView);
   const view = viewId ? searches.find((s) => s.id === viewId) ?? null : null;
-  const data = await getFeed(auth.tenantId);
   const viewData = view ? await getFeed(auth.tenantId, { view: view.id, bootstrap: false }) : null;
-  const progress = await setupProgress(repo, auth.tenantId);
   return (
     <FeedView
-      initial={JSON.parse(JSON.stringify(data))}
+      initial={data}
       initialView={view?.id ?? null}
-      initialViewData={viewData ? JSON.parse(JSON.stringify(viewData)) : null}
+      initialViewData={viewData}
+      initialFilters={initialFilters}
       views={searches.map((s) => ({ id: s.id, name: s.name }))}
-      progress={JSON.parse(JSON.stringify(progress))}
+      progress={progress}
     />
   );
 }

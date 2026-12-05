@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentTenant } from "./tenant.js";
 import type { Job } from "@jobflow/core";
 import { COVER_LETTER_ANSWER_KEY, JOB_RUNTIME } from "@jobflow/core";
-import type { Repository } from "@jobflow/db";
+import { createFileStore, type Repository } from "@jobflow/db";
 import {
   buildFillPlan,
   fillPlanOnPage,
@@ -120,8 +120,37 @@ async function formFill(repo: Repository, job: Job, ctx: HandlerCtx): Promise<Re
   const applicant = mapContactToApplicant(profile.prefs.contact, answers);
   // the saved cover letter goes to the form's cover-letter field, not the fuzzy question matcher
   if (coverLetter?.trim()) applicant.coverLetter = coverLetter;
-  // prefer this application's tailored PDF; fall back to the base résumé (§ per-role attach).
-  if (app?.tailoredResumeUrl) applicant.resumePath = app.tailoredResumeUrl;
+  // prefer this application's tailored PDF; else chosen/recommended base résumé file;
+  // else explicit contact.resumePath; else uploaded profile.resumeFile (§ per-role attach).
+  if (app?.tailoredResumeUrl) {
+    applicant.resumePath = app.tailoredResumeUrl;
+  } else {
+    const files = createFileStore();
+    const [resumes, matches] = await Promise.all([
+      repo.listResumes(agentTenant()),
+      repo.listMatchesForPostings(agentTenant(), [postingId]),
+    ]);
+    const recId = matches[0]?.resumeId ?? null;
+    const byId = new Map(resumes.map((r) => [r.id, r]));
+    const ordered = [
+      app?.baseResumeId ? byId.get(app.baseResumeId) : undefined,
+      recId ? byId.get(recId) : undefined,
+      resumes.find((r) => r.isDefault),
+      resumes[0],
+    ];
+    let resolved: string | null = null;
+    for (const r of ordered) {
+      if (!r?.resumeFile) continue;
+      resolved = await files.localPath(r.resumeFile.key).catch(() => null);
+      if (resolved) break;
+    }
+    if (resolved) {
+      applicant.resumePath = resolved;
+    } else if (!applicant.resumePath && profile.resumeFile) {
+      const p = await files.localPath(profile.resumeFile.key).catch(() => null);
+      if (p) applicant.resumePath = p;
+    }
+  }
   if (!applicant.email) throw new Error("No contact email set — fill your contact details in Settings first.");
 
   // unknown / aggregator sources get the conservative generic field map (fieldMapFor),

@@ -8,7 +8,7 @@ import { normCompany, normalizePosting, type Posting, type RawPosting } from "@j
 import { HONEST_VOICE } from "@jobflow/llm";
 import { sampleEvidence, toNewPosting, type PollEvent, type PollStats } from "@jobflow/pipeline";
 import type { SourceAdapter } from "@jobflow/adapters";
-import { defaultConfig, loadSampleProfile, rankTenant } from "@jobflow/service";
+import { defaultConfig, loadSampleProfile, rankTenant, saveResumeVariant } from "@jobflow/service";
 import { createJobflowMcpServer, createLocalStore, sharedRepo, type JobflowMcpOptions, type RepoAccess } from "../src/index.js";
 
 /**
@@ -505,5 +505,117 @@ describe("the store: lazy, serialised, released when idle, friendly when busy", 
     expect(opened).toBe(2);
     await access.close();
     expect(closed).toBe(2);
+  });
+});
+
+describe("multi-résumé profiles", () => {
+  async function multiFixture() {
+    const f = await fixture();
+    await saveResumeVariant(f.repo, f.tenantId, {
+      slug: "backend",
+      name: "Backend Systems",
+      category: "backend",
+      targetArchetypes: ["backend"],
+      skills: ["java", "kafka", "postgres", "redis", "docker"],
+      resumeText: "Alex Example\nSenior Backend Engineer\n- Built idempotent Java and Kafka ledger on PostgreSQL and Redis.",
+      isDefault: true,
+    });
+    await saveResumeVariant(f.repo, f.tenantId, {
+      slug: "ai",
+      name: "Applied AI Engineer",
+      category: "ai",
+      targetArchetypes: ["data_ml", "backend"],
+      skills: ["python", "pytorch", "llm", "rag", "fastapi"],
+      resumeText: "Alex Example\nApplied AI Engineer\n- Built Python RAG retrieval pipeline and PyTorch LLM evaluation harness.",
+      resumeLatex: "\\documentclass{article}\\begin{document}\nAlex Example -- Applied AI Engineer (PyTorch, RAG)\n\\end{document}",
+    });
+    const company = await f.repo.upsertCompany({ name: "NeuralForge", nameNorm: normCompany("NeuralForge"), atsType: "lever", atsSlug: "neuralforge" });
+    const aiPosting = await f.repo.upsertPosting(
+      await toNewPosting(
+        normalizePosting({
+          source: "lever",
+          tier: "tier1",
+          atsType: "lever",
+          atsJobId: "mcp-ai-1",
+          companyName: "NeuralForge",
+          companySlug: "neuralforge",
+          title: "Applied AI / LLM Engineer",
+          jdText: "Build LLM agents, RAG pipelines, and PyTorch inference in Python and FastAPI. Remote worldwide. 2-4 years.",
+          jdHtml: null,
+          locationRaw: "Remote (Worldwide)",
+          applyUrl: "https://jobs.lever.co/neuralforge/mcp-ai-1",
+          salaryRaw: null,
+          postedAt: new Date(),
+          fetchedAt: new Date(),
+          raw: {},
+        }),
+        company.id,
+        company.name,
+        embed,
+      ),
+    );
+    await rankTenant(f.repo, f.tenantId);
+    return { ...f, aiPosting };
+  }
+
+  it("exposes resumes in jobflow://profile, bestResume in list_jobs/get_job, and recommendedResume in prepare_application", async () => {
+    const { client, aiPosting } = await multiFixture();
+
+    const profRes = await client.readResource({ uri: "jobflow://profile" });
+    const profBody = (profRes.contents[0] as { text: string }).text;
+    const prof = JSON.parse(profBody);
+    expect(prof.resumes).toHaveLength(2);
+    expect(prof.resumes.find((r: { slug: string }) => r.slug === "ai")).toMatchObject({
+      slug: "ai",
+      name: "Applied AI Engineer",
+      category: "ai",
+      hasLatex: true,
+    });
+    expect(profBody).not.toContain(SECRET);
+    expect(profBody).not.toMatch(/llmApiKey|embedding/);
+
+    const list = await call(client, "list_jobs", { limit: 10 });
+    expect(list.isError).toBeFalsy();
+    const aiJob = list.structuredContent.jobs.find((j: { id: string }) => j.id === aiPosting.id);
+    expect(aiJob.bestResume).toBeDefined();
+    expect(aiJob.bestResume.slug).toBe("ai");
+    expect(aiJob.bestResume.scores.ai).toBeGreaterThanOrEqual(aiJob.bestResume.scores.backend);
+    expect(text(list)).toContain("resume: best ai");
+
+    const detail = await call(client, "get_job", { id: aiPosting.id });
+    expect(detail.isError).toBeFalsy();
+    expect(detail.structuredContent.job.bestResume.slug).toBe("ai");
+    expect(detail.structuredContent.apply.recommendedResume).toMatchObject({ slug: "ai", name: "Applied AI Engineer" });
+    expect(text(detail)).toContain("Best résumé: ai");
+
+    const prep = await call(client, "prepare_application", { id: aiPosting.id });
+    expect(prep.isError).toBeFalsy();
+    expect(prep.structuredContent.recommendedResume).toMatchObject({ slug: "ai", name: "Applied AI Engineer" });
+    expect(text(prep)).toContain("Recommended résumé: ai");
+  });
+
+  it("draft_document and tailor_application accept base_resume and project it into generation / prompt", async () => {
+    const { client, aiPosting, postings } = await multiFixture();
+
+    const draft = await call(client, "draft_document", { id: postings[0]!.id, kind: "resume_md", base_resume: "ai" });
+    expect(draft.isError).toBeFalsy();
+    expect(draft.structuredContent.baseResumeSlug).toBe("ai");
+    expect(draft.structuredContent.lint).not.toBeNull();
+    expect(typeof draft.structuredContent.lint.words).toBe("number");
+    expect(text(draft)).toContain("base: ai");
+    expect(text(draft)).toMatch(/Lint: \d+ words/);
+
+    const missing = await call(client, "draft_document", { id: postings[0]!.id, kind: "resume_md", base_resume: "nope" });
+    expect(missing.isError).toBe(true);
+    expect(text(missing)).toMatch(/No base résumé matches/);
+
+    const prompt = await client.getPrompt({
+      name: "tailor_application",
+      arguments: { jobId: aiPosting.id, kind: "resume_latex", base_resume: "ai" },
+    });
+    const body = prompt.messages.map((m) => (m.content.type === "text" ? m.content.text : "")).join("\n");
+    expect(body).toContain("BASE RÉSUMÉ SELECTED: Applied AI Engineer (slug: ai");
+    expect(body).toContain("PyTorch, RAG");
+    expect(body).toContain("\\begin{document}");
   });
 });

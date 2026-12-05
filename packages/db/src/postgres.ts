@@ -7,6 +7,7 @@ import type {
   ConnectedContext,
   DiscoverySource,
   Evidence,
+  KnowledgeDoc,
   ExperienceRange,
   Generation,
   GenerationKind,
@@ -18,6 +19,10 @@ import type {
   ParsedLocation,
   Posting,
   Profile,
+  Resume,
+  ResumeAdvice,
+  ResumeCategory,
+  RoleArchetype,
   SalaryBand,
   SalaryEstimate,
   SyncRunRecord,
@@ -244,6 +249,12 @@ export class PgRepository implements Repository {
   async listActivePostings(): Promise<Posting[]> {
     const { rows } = await this.q("select * from posting where is_active = true and status = 'active'");
     return rows.map(rowToPosting);
+  }
+  async countActivePostings(): Promise<number> {
+    const { rows } = await this.q<{ n: number }>(
+      "select count(*)::int as n from posting where is_active = true and status = 'active'",
+    );
+    return Number(rows[0]?.n ?? 0);
   }
   async listPostingsByCompany(companyId: string): Promise<Posting[]> {
     const { rows } = await this.q(
@@ -530,26 +541,105 @@ export class PgRepository implements Repository {
   async deleteEvidence(tenantId: string, id: string): Promise<void> {
     await this.q("delete from evidence where tenant_id = $1 and id = $2", [tenantId, id]);
   }
+  async listKnowledge(tenantId: string): Promise<KnowledgeDoc[]> {
+    const { rows } = await this.q("select * from knowledge_doc where tenant_id = $1 order by created_at, id", [tenantId]);
+    return rows.map(rowToKnowledge);
+  }
+  async saveKnowledge(d: KnowledgeDoc): Promise<KnowledgeDoc> {
+    // upsert by id, never across tenants (the WHERE turns a foreign id into a no-op)
+    await this.q(
+      `insert into knowledge_doc (id, tenant_id, title, body, tags, kind, enabled, source_key, updated_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       on conflict (id) do update set
+         title = excluded.title, body = excluded.body, tags = excluded.tags, kind = excluded.kind,
+         enabled = excluded.enabled, source_key = excluded.source_key, updated_at = excluded.updated_at
+       where knowledge_doc.tenant_id = excluded.tenant_id`,
+      [d.id, d.tenantId, d.title, d.body, d.tags, d.kind, d.enabled, d.sourceKey, new Date(d.updatedAt as string | Date)],
+    );
+    return d;
+  }
+  async deleteKnowledge(tenantId: string, id: string): Promise<void> {
+    await this.q("delete from knowledge_doc where tenant_id = $1 and id = $2", [tenantId, id]);
+  }
+  async listResumes(tenantId: string): Promise<Resume[]> {
+    const { rows } = await this.q(
+      "select * from resume where tenant_id = $1 order by is_default desc, created_at asc, id asc",
+      [tenantId],
+    );
+    return rows.map(rowToResume);
+  }
+  async getResume(tenantId: string, id: string): Promise<Resume | null> {
+    const { rows } = await this.q("select * from resume where tenant_id = $1 and id = $2", [tenantId, id]);
+    return rows[0] ? rowToResume(rows[0]) : null;
+  }
+  async getResumeBySlug(tenantId: string, slug: string): Promise<Resume | null> {
+    const { rows } = await this.q("select * from resume where tenant_id = $1 and lower(slug) = lower($2)", [tenantId, slug]);
+    return rows[0] ? rowToResume(rows[0]) : null;
+  }
+  async saveResume(r: Resume): Promise<Resume> {
+    const existingBySlug = await this.getResumeBySlug(r.tenantId, r.slug);
+    const id = existingBySlug ? existingBySlug.id : r.id;
+    if (r.isDefault) {
+      await this.q("update resume set is_default = false where tenant_id = $1 and id <> $2", [r.tenantId, id]);
+    }
+    const { rows } = await this.q(
+      `insert into resume (id, tenant_id, slug, name, category, tags, target_archetypes, skills, resume_text, resume_latex, resume_file, embedding, is_default, created_at, updated_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       on conflict (id) do update set
+         slug = excluded.slug, name = excluded.name, category = excluded.category, tags = excluded.tags,
+         target_archetypes = excluded.target_archetypes, skills = excluded.skills,
+         resume_text = excluded.resume_text, resume_latex = excluded.resume_latex,
+         resume_file = excluded.resume_file, embedding = excluded.embedding,
+         is_default = excluded.is_default, updated_at = excluded.updated_at
+       where resume.tenant_id = excluded.tenant_id
+       returning *`,
+      [
+        id, r.tenantId, r.slug, r.name, r.category, r.tags, r.targetArchetypes, r.skills,
+        r.resumeText, r.resumeLatex, r.resumeFile ? JSON.stringify(r.resumeFile) : null,
+        r.embedding ? JSON.stringify(r.embedding) : null, r.isDefault,
+        new Date(r.createdAt as string | Date), new Date(r.updatedAt as string | Date),
+      ],
+    );
+    return rows[0] ? rowToResume(rows[0]) : { ...r, id };
+  }
+  async deleteResume(tenantId: string, id: string): Promise<void> {
+    await this.q("delete from resume where tenant_id = $1 and id = $2", [tenantId, id]);
+  }
+  async setDefaultResume(tenantId: string, id: string): Promise<void> {
+    const target = await this.getResume(tenantId, id);
+    if (!target) return;
+    await this.q("update resume set is_default = (id = $2), updated_at = now() where tenant_id = $1", [tenantId, id]);
+  }
 
   // ── matches ──
   async saveMatches(matches: Match[]): Promise<void> {
     for (const m of matches) {
       await this.q(
-        `insert into match (id, tenant_id, posting_id, score, score_breakdown, rule_pass, why_fit, gap, stack_note, level_note, red_flags, generated_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now())
+        `insert into match (id, tenant_id, posting_id, score, score_breakdown, rule_pass, why_fit, gap, stack_note, level_note, red_flags, resume_id, resume_slug, resume_scores, resume_advice, generated_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
          on conflict (tenant_id, posting_id) do update set
            score = excluded.score, score_breakdown = excluded.score_breakdown, rule_pass = excluded.rule_pass,
            why_fit = excluded.why_fit, gap = excluded.gap, stack_note = excluded.stack_note,
-           level_note = excluded.level_note, red_flags = excluded.red_flags, generated_at = now()`,
-        [m.id, m.tenantId, m.postingId, m.score, JSON.stringify(m.scoreBreakdown), m.rulePass, m.whyFit, m.gap, m.stackNote, m.levelNote, m.redFlags],
+           level_note = excluded.level_note, red_flags = excluded.red_flags,
+           resume_id = excluded.resume_id, resume_slug = excluded.resume_slug,
+           resume_scores = excluded.resume_scores, resume_advice = excluded.resume_advice, generated_at = now()`,
+        [
+          m.id, m.tenantId, m.postingId, m.score, JSON.stringify(m.scoreBreakdown), m.rulePass,
+          m.whyFit, m.gap, m.stackNote, m.levelNote, m.redFlags,
+          m.resumeId ?? null, m.resumeSlug ?? null,
+          m.resumeScores ? JSON.stringify(m.resumeScores) : null,
+          m.resumeAdvice ? JSON.stringify(m.resumeAdvice) : null,
+        ],
       );
     }
   }
   async listMatches(tenantId: string, limit = 50): Promise<Array<Match & { posting: Posting }>> {
     // feed = rule-passing + active + non-invalidated/stale + not archived by this tenant +
-    // a canonical posting (a match scored before its posting became a duplicate is stale)
+    // a canonical posting (a match scored before its posting became a duplicate is stale).
+    // Strip jd_embedding in SQL: feed callers never read embeddings, and skipping 384-float
+    // JSON arrays across hundreds of rows avoids megabytes of serialization overhead.
     const { rows } = await this.q(
-      `select m.*, row_to_json(p.*) as posting from match m
+      `select m.*, (to_jsonb(p.*) - 'jd_embedding') as posting from match m
        join posting p on p.id = m.posting_id
        left join posting_user_state s on s.posting_id = p.id and s.tenant_id = m.tenant_id
        where m.tenant_id = $1 and m.rule_pass = true and p.is_active = true and p.status = 'active'
@@ -558,6 +648,29 @@ export class PgRepository implements Repository {
       [tenantId, limit],
     );
     return rows.map((r) => ({ ...rowToMatch(r), posting: rowToPosting(r.posting) }));
+  }
+  async countFreshMatches(
+    tenantId: string,
+    since: Date,
+    minScore: number,
+    strongScore: number,
+  ): Promise<{ newMatches: number; strongMatches: number }> {
+    const { rows } = await this.q<{ new_matches: number; strong_matches: number }>(
+      `select
+         count(*) filter (where m.score >= $3)::int as new_matches,
+         count(*) filter (where m.score >= $4)::int as strong_matches
+       from match m
+       join posting p on p.id = m.posting_id
+       left join posting_user_state s on s.posting_id = p.id and s.tenant_id = m.tenant_id
+       where m.tenant_id = $1 and m.rule_pass = true and p.is_active = true and p.status = 'active'
+         and p.canonical_id is null and coalesce(s.archived, false) = false
+         and p.first_seen >= $2`,
+      [tenantId, since, minScore, strongScore],
+    );
+    return {
+      newMatches: Number(rows[0]?.new_matches ?? 0),
+      strongMatches: Number(rows[0]?.strong_matches ?? 0),
+    };
   }
   async listMatchesForPostings(tenantId: string, postingIds: string[]): Promise<Match[]> {
     if (postingIds.length === 0) return [];
@@ -646,9 +759,9 @@ export class PgRepository implements Repository {
       [g.tenantId, g.postingId, g.kind, g.prompt],
     );
     await this.q(
-      `insert into generation (id, tenant_id, posting_id, kind, prompt, content, model, input_hash)
-       values ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [g.id, g.tenantId, g.postingId, g.kind, g.prompt, g.content, g.model, g.inputHash],
+      `insert into generation (id, tenant_id, posting_id, base_resume_id, kind, prompt, content, model, input_hash)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [g.id, g.tenantId, g.postingId, g.baseResumeId ?? null, g.kind, g.prompt, g.content, g.model, g.inputHash],
     );
     return g;
   }
@@ -693,14 +806,14 @@ export class PgRepository implements Repository {
 
   async upsertApplication(a: Application): Promise<Application> {
     await this.q(
-      `insert into application (id, tenant_id, posting_id, status, applied_via, tailored_resume_url, resume_variant, answers, submitted_at, next_action, next_action_at, outcome)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      `insert into application (id, tenant_id, posting_id, status, applied_via, tailored_resume_url, resume_variant, base_resume_id, answers, submitted_at, next_action, next_action_at, outcome)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        on conflict (tenant_id, posting_id) do update set
          status = excluded.status, applied_via = excluded.applied_via,
          tailored_resume_url = excluded.tailored_resume_url, resume_variant = excluded.resume_variant,
-         answers = excluded.answers, submitted_at = excluded.submitted_at,
+         base_resume_id = excluded.base_resume_id, answers = excluded.answers, submitted_at = excluded.submitted_at,
          next_action = excluded.next_action, next_action_at = excluded.next_action_at, outcome = excluded.outcome`,
-      [a.id, a.tenantId, a.postingId, a.status, a.appliedVia, a.tailoredResumeUrl, a.resumeVariant, JSON.stringify(a.answers), a.submittedAt, a.nextAction, a.nextActionAt, a.outcome],
+      [a.id, a.tenantId, a.postingId, a.status, a.appliedVia, a.tailoredResumeUrl, a.resumeVariant, a.baseResumeId ?? null, JSON.stringify(a.answers), a.submittedAt, a.nextAction, a.nextActionAt, a.outcome],
     );
     return a;
   }
@@ -1165,7 +1278,7 @@ function rowToContext(r: SqlRow): ConnectedContext {
 }
 function rowToGeneration(r: SqlRow): Generation {
   return {
-    id: r.id, tenantId: r.tenant_id, postingId: r.posting_id ?? null, kind: r.kind,
+    id: r.id, tenantId: r.tenant_id, postingId: r.posting_id ?? null, baseResumeId: r.base_resume_id ?? null, kind: r.kind,
     prompt: r.prompt ?? "", content: r.content, model: r.model ?? "echo",
     inputHash: r.input_hash, createdAt: r.created_at,
   };
@@ -1173,17 +1286,48 @@ function rowToGeneration(r: SqlRow): Generation {
 function rowToEvidence(r: SqlRow): Evidence {
   return { id: r.id, tenantId: r.tenant_id, project: r.project, headline: r.headline, detail: r.detail, metric: r.metric, tags: r.tags ?? [], embedding: parseJson(r.embedding, null), origin: r.origin ?? "manual" };
 }
+function rowToKnowledge(r: SqlRow): KnowledgeDoc {
+  return {
+    id: r.id, tenantId: r.tenant_id, title: r.title, body: r.body ?? "", tags: r.tags ?? [], kind: r.kind === "rules" ? "rules" : "notes",
+    enabled: r.enabled !== false, sourceKey: r.source_key ?? null, updatedAt: r.updated_at,
+  };
+}
+function rowToResume(r: SqlRow): Resume {
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    slug: r.slug,
+    name: r.name,
+    category: (r.category ?? "custom") as ResumeCategory,
+    tags: r.tags ?? [],
+    targetArchetypes: (r.target_archetypes ?? []) as RoleArchetype[],
+    skills: r.skills ?? [],
+    resumeText: r.resume_text ?? "",
+    resumeLatex: r.resume_latex ?? "",
+    resumeFile: parseJson(r.resume_file, null),
+    embedding: parseJson(r.embedding, null),
+    isDefault: !!r.is_default,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
 function rowToMatch(r: SqlRow): Match {
   return {
     id: r.id, tenantId: r.tenant_id, postingId: r.posting_id, score: Number(r.score),
     scoreBreakdown: parseJson<ScoreBreakdown>(r.score_breakdown, {} as ScoreBreakdown), rulePass: r.rule_pass, whyFit: r.why_fit, gap: r.gap,
-    stackNote: r.stack_note, levelNote: r.level_note, redFlags: r.red_flags ?? [], generatedAt: r.generated_at,
+    stackNote: r.stack_note, levelNote: r.level_note, redFlags: r.red_flags ?? [],
+    resumeId: r.resume_id ?? null,
+    resumeSlug: r.resume_slug ?? null,
+    resumeScores: parseJson<Record<string, number> | null>(r.resume_scores, null),
+    resumeAdvice: parseJson<ResumeAdvice | null>(r.resume_advice, null),
+    generatedAt: r.generated_at,
   };
 }
 function rowToApplication(r: SqlRow): Application {
   return {
     id: r.id, tenantId: r.tenant_id, postingId: r.posting_id, status: r.status, appliedVia: r.applied_via,
-    tailoredResumeUrl: r.tailored_resume_url, resumeVariant: r.resume_variant, answers: parseJson(r.answers, {}),
+    tailoredResumeUrl: r.tailored_resume_url, resumeVariant: r.resume_variant, baseResumeId: r.base_resume_id ?? null,
+    answers: parseJson(r.answers, {}),
     submittedAt: r.submitted_at, nextAction: r.next_action, nextActionAt: r.next_action_at, outcome: r.outcome,
   };
 }

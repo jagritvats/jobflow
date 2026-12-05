@@ -3,7 +3,7 @@ import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FileStore, Repository } from "@jobflow/db";
 import { defaultDataDir, ensurePrivateDir } from "@jobflow/db";
-import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, type Application, type Posting, type Profile } from "@jobflow/core";
+import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, type Application, type Posting, type Profile, type Resume, type ResumeAdvice } from "@jobflow/core";
 import {
   buildFillPlan,
   mapContactToApplicant,
@@ -27,9 +27,20 @@ import { candidateName } from "@jobflow/llm";
 export interface ApplyResume {
   /** absolute path the filler would attach, or null when none is known */
   path: string | null;
-  source: "tailored" | "profile" | "none";
+  source: "tailored" | "resume" | "profile" | "none";
   /** the file is on disk (a stale path is reported, never silently attached) */
   exists: boolean;
+  /** when source === "resume", which named base résumé was chosen */
+  resumeSlug?: string | null;
+  resumeName?: string | null;
+}
+
+export interface RecommendedResumeSummary {
+  id: string;
+  slug: string;
+  name: string;
+  action: ResumeAdvice["action"];
+  summary: string;
 }
 
 export interface ApplyPlan {
@@ -41,6 +52,8 @@ export interface ApplyPlan {
   /** null when the posting has no apply URL */
   plan: FillPlan | null;
   resume: ApplyResume;
+  /** recommended base résumé from multi-résumé scoring (null in single-résumé mode) */
+  recommendedResume: RecommendedResumeSummary | null;
   /** a saved cover letter is mapped to the form's cover-letter field */
   coverLetter: boolean;
   /** what the user should fix before filling: "email", "name", "resume", "resumeFormat", "applyUrl" */
@@ -68,11 +81,35 @@ async function onDisk(path: string | null | undefined): Promise<boolean> {
 }
 
 /**
- * The résumé to attach: this application's tailored PDF, else the profile's base résumé
- * (an explicit contact.resumePath, else the uploaded file in the file store).
+ * The résumé to attach (single shared resolver for apply plan & form-filler):
+ *   1. this application's tailored PDF
+ *   2. explicitly chosen base résumé's file (app.baseResumeId)
+ *   3. recommended winning base résumé's file (match.resumeId)
+ *   4. default base résumé's file
+ *   5. legacy profile résumé (contact.resumePath, else profile.resumeFile)
  */
-async function resolveResume(profile: Profile, app: Application | null, files: FileStore | null): Promise<ApplyResume> {
+async function resolveResume(
+  profile: Profile,
+  app: Application | null,
+  resumes: readonly Resume[],
+  recommendedId: string | null,
+  files: FileStore | null,
+): Promise<ApplyResume> {
   if (app?.tailoredResumeUrl) return { path: app.tailoredResumeUrl, source: "tailored", exists: await onDisk(app.tailoredResumeUrl) };
+  if (files && resumes.length) {
+    const byId = new Map(resumes.map((r) => [r.id, r]));
+    const candidates = [
+      app?.baseResumeId ? byId.get(app.baseResumeId) : undefined,
+      recommendedId ? byId.get(recommendedId) : undefined,
+      resumes.find((r) => r.isDefault),
+      resumes[0],
+    ].filter((r): r is Resume => !!r);
+    for (const r of candidates) {
+      if (!r.resumeFile) continue;
+      const p = await files.localPath(r.resumeFile.key).catch(() => null);
+      if (p) return { path: p, source: "resume", exists: true, resumeSlug: r.slug, resumeName: r.name };
+    }
+  }
   const explicit = profile.prefs.contact.resumePath?.trim();
   if (explicit) return { path: explicit, source: "profile", exists: await onDisk(explicit) };
   if (profile.resumeFile && files) {
@@ -100,12 +137,29 @@ export async function buildApplyPlan(
   const company = posting.atsType === "greenhouse" ? await repo.getCompany(posting.companyId).catch(() => null) : null;
   const applyUrl = resolveApplyUrl(posting.atsType, posting.applyUrl, { slug: company?.atsSlug, jobId: posting.atsJobId });
 
-  const profile = (await repo.getProfile(tenantId)) ?? blankProfile(tenantId);
-  const application = await repo.getApplicationByPosting(tenantId, postingId);
+  const [profile, application, resumes, matches] = await Promise.all([
+    repo.getProfile(tenantId).then((p) => p ?? blankProfile(tenantId)),
+    repo.getApplicationByPosting(tenantId, postingId),
+    repo.listResumes(tenantId),
+    repo.listMatchesForPostings(tenantId, [postingId]),
+  ]);
+  const match = matches[0] ?? null;
+  const winResume = match?.resumeId ? resumes.find((r) => r.id === match.resumeId) : undefined;
+  const recommendedResume: RecommendedResumeSummary | null =
+    match?.resumeId && (winResume || match.resumeSlug)
+      ? {
+          id: match.resumeId,
+          slug: winResume?.slug ?? match.resumeSlug ?? "",
+          name: winResume?.name ?? match.resumeAdvice?.resumeName ?? match.resumeSlug ?? "",
+          action: match.resumeAdvice?.action ?? "use_as_is",
+          summary: match.resumeAdvice?.summary ?? `Apply with ${winResume?.slug ?? match.resumeSlug}`,
+        }
+      : null;
+
   const { [COVER_LETTER_ANSWER_KEY]: coverLetter, ...answers } = application?.answers ?? {};
   const applicant = mapContactToApplicant(profile.prefs.contact, answers);
   if (coverLetter?.trim()) applicant.coverLetter = coverLetter;
-  const resume = await resolveResume(profile, application, files);
+  const resume = await resolveResume(profile, application, resumes, match?.resumeId ?? null, files);
   // only an existing file is attached — a dangling path would fail the upload mid-form
   applicant.resumePath = resume.exists ? resume.path ?? undefined : undefined;
 
@@ -126,6 +180,7 @@ export async function buildApplyPlan(
     applicant,
     plan,
     resume,
+    recommendedResume,
     coverLetter: !!coverLetter?.trim(),
     missing,
     dryRun: plan ? renderDryRun(plan) : "No apply URL on this posting — open the listing and apply there.",
@@ -143,6 +198,7 @@ export interface ApplicationPatch {
   answers?: Record<string, string>;
   tailoredResumeUrl?: string | null;
   appliedVia?: string | null;
+  baseResumeId?: string | null;
 }
 
 /**
@@ -164,6 +220,7 @@ export async function trackApplication(
     appliedVia: null,
     tailoredResumeUrl: null,
     resumeVariant: null,
+    baseResumeId: null,
     answers: {},
     submittedAt: null,
     nextAction: null,
@@ -180,6 +237,7 @@ export async function trackApplication(
     answers: patch.answers ? { ...base.answers, ...patch.answers } : base.answers,
     tailoredResumeUrl: patch.tailoredResumeUrl !== undefined ? patch.tailoredResumeUrl : base.tailoredResumeUrl,
     appliedVia: patch.appliedVia !== undefined ? patch.appliedVia : base.appliedVia,
+    baseResumeId: patch.baseResumeId !== undefined ? patch.baseResumeId : base.baseResumeId,
     submittedAt: status === "applied" && !base.submittedAt ? new Date() : base.submittedAt,
   };
   return repo.upsertApplication(next);

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { blankProfile } from "@jobflow/pipeline";
-import type { Profile } from "@jobflow/core";
+import { FeedSize, type Profile } from "@jobflow/core";
 import { getRepo, ensureTenant } from "@/lib/repo";
 import { rerankOnly } from "@/lib/feed";
 import { guard } from "@/lib/auth";
@@ -38,6 +38,8 @@ const Patch = z.object({
         })
         .partial()
         .optional(),
+      /** cards per feed page (a view cap; every posting is still scored) */
+      feedSize: FeedSize.optional(),
       stackProfile: z.array(z.string()).optional(),
       targetArchetypes: z.array(z.string()).optional(),
       remoteGeoOk: z.array(z.string()).optional(),

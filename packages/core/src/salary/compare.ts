@@ -1,6 +1,7 @@
 import type { Posting, SalaryBand } from "../schema/entities.js";
 import type { SalaryConfidence } from "../schema/enums.js";
-import { convertWithInfo, type FxTable } from "./fx.js";
+import { convertCurrency, convertWithInfo, type FxTable } from "./fx.js";
+import type { PayView } from "./format.js";
 import { isAnnualisedRate } from "./period.js";
 
 /**
@@ -92,4 +93,95 @@ export function payForSort(p: Pick<Posting, "salary" | "salaryEstimate">, curren
   const e = p.salaryEstimate;
   if (e) return convertWithInfo(e.median, e.currency, currency, opts)?.amount ?? null;
   return null;
+}
+
+// ── interactive feed salary slider helpers ──
+
+const USD_TICKS = [
+  0, 40_000, 60_000, 80_000, 100_000, 120_000, 140_000, 160_000, 180_000,
+  200_000, 225_000, 250_000, 300_000, 350_000, 400_000, 500_000,
+];
+const INR_TICKS = [
+  0, 500_000, 1_000_000, 1_500_000, 2_000_000, 2_500_000, 3_000_000, 3_500_000,
+  4_000_000, 4_500_000, 5_000_000, 6_000_000, 7_500_000, 10_000_000, 12_500_000,
+  15_000_000, 20_000_000,
+];
+const EUR_TICKS = [
+  0, 30_000, 45_000, 60_000, 75_000, 90_000, 105_000, 120_000, 140_000,
+  160_000, 180_000, 200_000, 250_000, 300_000,
+];
+const MID_DOLLAR_TICKS = [
+  0, 50_000, 75_000, 100_000, 120_000, 140_000, 160_000, 180_000, 200_000,
+  225_000, 250_000, 300_000, 350_000,
+];
+
+/** Curated annual tick ladder for an interactive salary slider (index 0 = "any"). */
+export function salarySliderTicks(currency: string, fx?: FxTable): readonly number[] {
+  const cur = currency.toUpperCase();
+  if (cur === "INR") return INR_TICKS;
+  if (cur === "USD") return USD_TICKS;
+  if (cur === "EUR" || cur === "GBP" || cur === "CHF") return EUR_TICKS;
+  if (cur === "CAD" || cur === "AUD" || cur === "SGD") return MID_DOLLAR_TICKS;
+  return USD_TICKS.map((v) => {
+    if (v === 0) return 0;
+    const conv = convertCurrency(v, "USD", cur, fx);
+    if (conv == null || !(conv > 0)) return v;
+    const p = 10 ** (Math.floor(Math.log10(conv)) - 1);
+    return Math.round(conv / p) * p;
+  });
+}
+
+/** Snap an annual amount to the nearest tick index (returns 0 for <= 0). */
+export function nearestSalaryTickIndex(amount: number, ticks: readonly number[]): number {
+  if (!(amount > 0) || ticks.length <= 1) return 0;
+  let best = 1;
+  let bestDiff = Math.abs(ticks[1]! - amount);
+  for (let i = 2; i < ticks.length; i++) {
+    const diff = Math.abs(ticks[i]! - amount);
+    if (diff < bestDiff) {
+      best = i;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+export type PayMinimumOutcome = "pass" | "unpriced" | "estimated" | "below_stated" | "below_estimate";
+
+/**
+ * Evaluate a card's PayView against an interactive minimum-pay filter.
+ * - Unpriced cards return "unpriced" (caller keeps by default unless `hideUnpriced` or `statedOnly`).
+ * - Cross-currency checks widen the card's upper figure by `(1 + fxUncertainty)` so FX drift
+ *   never hides a borderline job.
+ * - Estimates are checked on their upper bound (`max`, or `median * 1.25` for collapsed rough figures).
+ */
+export function payMeetsMinimum(
+  comp: Pick<PayView, "currency" | "min" | "max" | "median" | "estimate" | "rough"> | null,
+  minAnnual: number,
+  targetCurrency: string,
+  opts: CompareOptions & { statedOnly?: boolean; hideUnpriced?: boolean } = {},
+): PayMinimumOutcome {
+  if (!comp) {
+    if (opts.statedOnly) return "estimated";
+    return opts.hideUnpriced ? "unpriced" : "pass";
+  }
+  if (opts.statedOnly && comp.estimate) return "estimated";
+  if (!(minAnnual > 0)) return "pass";
+
+  let top: number | null;
+  if (comp.estimate) {
+    const hi = comp.max ?? comp.median ?? comp.min;
+    const mid = comp.median ?? hi;
+    top = comp.rough && mid != null && hi != null && hi <= mid ? mid * 1.25 : hi;
+  } else {
+    top = comp.max ?? comp.min;
+  }
+  if (top == null || !(top > 0)) return "pass";
+
+  const conv = convertWithInfo(top, comp.currency, targetCurrency, opts);
+  if (!conv) return "pass"; // unknown currency is never hidden by guesswork
+  if (conv.amount * (1 + conv.uncertainty) < minAnnual) {
+    return comp.estimate ? "below_estimate" : "below_stated";
+  }
+  return "pass";
 }

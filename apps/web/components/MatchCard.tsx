@@ -1,9 +1,33 @@
+import { memo } from "react";
 import type { FeedCard } from "@/lib/feed";
-import { ageText, experienceText, locationText, payText, roleText } from "@/lib/cardText";
-import { Badge, Icon, ScoreRing } from "@/components/ui";
+import { ageText, experienceText, locationText, payText, roleText, sourceLabel } from "@/lib/cardText";
+import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
+import { Badge, Icon, ScoreRing, type Tone } from "@/components/ui";
 import { skillText } from "@jobflow/core";
 
 const TIER3 = new Set(["naukri", "ambitionbox", "glassdoor", "linkedin"]);
+
+const RESUME_ACTION_PILL: Record<"use_as_is" | "tailor" | "gap", string> = {
+  use_as_is: "as-is",
+  tailor: "tailor",
+  gap: "gap",
+};
+
+function resumeActionTone(action?: "use_as_is" | "tailor" | "gap"): Tone {
+  if (action === "use_as_is") return "good";
+  if (action === "tailor") return "info";
+  if (action === "gap") return "warn";
+  return "accent";
+}
+
+function resumeTooltip(best: NonNullable<FeedCard["bestResume"]>): string {
+  const scoresLine = Object.entries(best.scores)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([slug, score]) => `${slug} ${score}`)
+    .join(" · ");
+  const parts = [best.advice?.summary, scoresLine].filter(Boolean);
+  return parts.join(" — ") || `Best résumé: ${best.name}`;
+}
 
 /*
  * One job in a list (Jobs, Search) — the card is the product. Scan path, top to bottom:
@@ -14,13 +38,15 @@ const TIER3 = new Set(["naukri", "ambitionbox", "glassdoor", "linkedin"]);
  * fit judgement. Nothing the scorer knows about a caveat hides behind a hover; tooltips only
  * add the "why".
  */
-export function MatchCard({
+export const MatchCard = memo(function MatchCard({
   card,
   index: _index,
   scored = true,
   selected = false,
+  userYoe = null,
   onSave,
   onHide,
+  onMarkApplied,
   onInvalidate,
   moreAtCompany = 0,
 }: {
@@ -32,8 +58,11 @@ export function MatchCard({
   scored?: boolean;
   /** keyboard focus on the Jobs page */
   selected?: boolean;
+  /** candidate's years of experience for estimated-pay lookup queries */
+  userYoe?: number | null;
   onSave?: (card: FeedCard) => void;
   onHide?: (card: FeedCard) => void;
+  onMarkApplied?: (card: FeedCard) => void;
   /** only in the "Reported" collection: restore a listing marked invalid */
   onInvalidate?: (card: FeedCard) => void;
 }) {
@@ -42,7 +71,9 @@ export function MatchCard({
   const locText = locationText(card);
   const exp = experienceText(card.experience);
   const pay = payText(card);
+  const salaryLinks = card.comp && pay?.estimate ? buildSalaryLookupLinks(card, userYoe) : null;
   const jobHref = `/jobs/${card.id}`;
+  const tailorHref = card.bestResume?.slug ? `/tailor/${card.id}?base=${encodeURIComponent(card.bestResume.slug)}` : `/tailor/${card.id}`;
   const titleId = `match-${card.id}-title`;
   const presets = card.presets ?? [];
 
@@ -110,7 +141,15 @@ export function MatchCard({
               employer board
             </Badge>
           ) : (
-            <Badge title="Found on a job aggregator — check the original listing">via {card.source.replace(/_/g, " ")}</Badge>
+            <Badge title={`Found via ${sourceLabel(card.source)} — check the original listing`}>via {sourceLabel(card.source)}</Badge>
+          )}
+          {card.companyType && (
+            <Badge
+              tone={card.companyType === "startup" ? "accent" : "neutral"}
+              title={card.companyTypeReason ?? (card.companyType === "startup" ? "Startup employer" : "Corporate / enterprise employer")}
+            >
+              {card.companyType}
+            </Badge>
           )}
           {TIER3.has(card.source) && <Badge tone="warn">found by your local agent</Badge>}
           {card.agency && (
@@ -133,13 +172,44 @@ export function MatchCard({
               asks {exp}
             </Badge>
           )}
-          {card.comp && pay && (
-            <Badge estimate={pay.estimate} className="tag comp" data-estimate={pay.estimate || undefined} title={pay.title}>
-              {card.comp.label}{" "}
-              <span className="conf">
-                · {pay.estimate ? `${Math.round((card.comp.confidenceScore ?? 0) * 100)}%` : card.comp.confidence}
-              </span>
+          {scored && card.bestResume && (
+            <Badge
+              tone={resumeActionTone(card.bestResume.advice?.action)}
+              className="match__resume-badge"
+              title={resumeTooltip(card.bestResume)}
+            >
+              <span>best: {card.bestResume.slug}</span>
+              {card.bestResume.advice && (
+                <span className="match__resume-pill">{RESUME_ACTION_PILL[card.bestResume.advice.action]}</span>
+              )}
             </Badge>
+          )}
+          {card.comp && pay && (
+            salaryLinks ? (
+              <a
+                className="badge badge--neutral badge--estimate tag comp comp--lookup"
+                data-estimate="true"
+                href={salaryLinks.googleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                title={`Verify estimate on Google: "${salaryLinks.query}" · ${pay.title}`}
+              >
+                {card.comp.label}{" "}
+                <span className="conf">
+                  · {Math.round((card.comp.confidenceScore ?? 0) * 100)}%
+                </span>
+                <span className="comp__ext" aria-hidden="true">↗</span>
+                <span className="sr-only"> (verify estimate on Google in a new tab)</span>
+              </a>
+            ) : (
+              <Badge estimate={pay.estimate} className="tag comp" data-estimate={pay.estimate || undefined} title={pay.title}>
+                {card.comp.label}{" "}
+                <span className="conf">
+                  · {card.comp.confidence}
+                </span>
+              </Badge>
+            )
           )}
         </div>
 
@@ -233,6 +303,17 @@ export function MatchCard({
               <span className="btn__text">{card.archived ? "unhide" : "hide"}</span>
             </button>
           )}
+          {onMarkApplied && !card.applied && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={() => onMarkApplied(card)}
+              title="Record that you submitted an application for this role"
+            >
+              <Icon name="check" size={14} />
+              <span className="btn__text">mark applied</span>
+            </button>
+          )}
           {onInvalidate && card.invalidated && (
             <button type="button" className="btn btn--ghost btn--sm btn--danger-quiet" onClick={() => onInvalidate(card)} title="Restore this listing">
               <Icon name="restore" size={14} />
@@ -241,15 +322,28 @@ export function MatchCard({
           )}
         </div>
         <div className="match__go">
-          <a className="btn btn--secondary btn--sm" href={`/tailor/${card.id}`} title="Draft a résumé, cover letter or answers for this job — from your own material">
+          <a className="btn btn--secondary btn--sm" href={tailorHref} title="Draft a résumé, cover letter or answers for this job — from your own material">
             <Icon name="pencil" size={14} />
             tailor
           </a>
-          <a className="btn btn--primary btn--sm" href={`${jobHref}#apply`} title="See what's ready, open or pre-fill the form — you always submit">
-            Apply →
-          </a>
+          {card.applyUrl ? (
+            <a
+              className="btn btn--primary btn--sm"
+              href={card.applyUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open the company's career / application page in a new tab"
+            >
+              Apply ↗
+              <span className="sr-only"> (opens career page in a new tab)</span>
+            </a>
+          ) : (
+            <a className="btn btn--primary btn--sm" href={`${jobHref}#apply`} title="See what's ready, open or pre-fill the form — you always submit">
+              Apply →
+            </a>
+          )}
         </div>
       </div>
     </article>
   );
-}
+});

@@ -8,11 +8,44 @@ import { Badge, Banner, Button, ButtonLink, Chip, EmptyState, Panel, Segmented, 
 import { FilterDrawer } from "./ui/FilterDrawer";
 import { roleText } from "@/lib/cardText";
 import { todaySummary, type TodaySummary } from "@/lib/today";
-import { DIVERSIFY_WINDOW, diversifyByCompany, diversifyKey, moreBelow } from "@jobflow/core";
+import {
+  COMPANY_TYPES,
+  CURRENCY_BUCKETS,
+  countActiveFilters,
+  currencyBucketOf,
+  effectiveSliderCurrency,
+  emptyFilters,
+  hasActiveFilters,
+  hiddenBy,
+  hydrateFilters,
+  serializeFilterParams,
+  sliderCurrencyChoices,
+  switchSliderCurrency,
+  toFxTable,
+  toggleCurrencyFilter,
+  type CompanyTypeFilter,
+  type CurrencyBucket,
+  type FeedFilters,
+  type FeedTab,
+  type ResumeActionFilter,
+  type SerializedFeedFilters,
+} from "@/lib/feedFilters";
+import {
+  DIVERSIFY_WINDOW,
+  currencySymbol,
+  diversifyByCompany,
+  diversifyKey,
+  formatAmount,
+  formatSalary,
+  moreBelow,
+  nearestSalaryTickIndex,
+  salarySliderTicks,
+} from "@jobflow/core";
 import { onSyncFinished, startSync, useSyncStatus } from "@/lib/syncClient";
 import { runHeadline } from "./SyncDetails";
 
 const ARCHETYPES = ["backend", "platform", "infra_devops", "fullstack", "data_ml", "data_analytics", "sre", "frontend", "mobile"];
+const PAGE_SIZE = 40;
 const MODES = ["remote", "hybrid", "onsite"];
 /** remote-region chips; only the regions present in YOUR jobs are offered (region-neutral). */
 const GEOS: Array<{ id: string; label: string }> = [
@@ -23,41 +56,14 @@ const GEOS: Array<{ id: string; label: string }> = [
   { id: "eu_only", label: "EU only" },
   { id: "country_only", label: "one country only" },
 ];
+const RESUME_ACTION_OPTIONS: Array<{ id: ResumeActionFilter; label: string; title: string }> = [
+  { id: "use_as_is", label: "apply as-is", title: "Winning résumé already covers the posting's core skills" },
+  { id: "tailor", label: "worth tailoring", title: "You have matching skills in another résumé, Evidence Bank, or Knowledge Base that tailoring can pull in" },
+  { id: "gap", label: "skill gap", title: "Posting asks for skills absent from your material" },
+];
 
-/** a tab: the whole ranked list, one of your saved searches, or a collection */
-type Tab = { kind: "all" } | { kind: "view"; id: string } | { kind: "saved" } | { kind: "hidden" };
+type Tab = FeedTab;
 const tabKey = (t: Tab) => (t.kind === "view" ? `view:${t.id}` : t.kind);
-
-interface Filters {
-  minScore: number;
-  maxYears: number;
-  presets: Set<string>;
-  roles: Set<string>;
-  modes: Set<string>;
-  geos: Set<string>;
-  hideUsOnly: boolean;
-  hideServices: boolean;
-  hideAgency: boolean;
-  hideUnworkable: boolean;
-  minTrust: number;
-}
-const NO_FILTERS: Filters = { minScore: 0, maxYears: 0, presets: new Set(), roles: new Set(), modes: new Set(), geos: new Set(), hideUsOnly: false, hideServices: false, hideAgency: false, hideUnworkable: false, minTrust: 0 };
-
-/** the FIRST filter that hides a card (so the hidden report adds up), or null */
-function hiddenBy(c: FeedCard, f: Filters): string | null {
-  if (f.minScore && c.score < f.minScore) return "min score";
-  if (f.maxYears > 0 && c.experience.min != null && c.experience.min > f.maxYears) return "years asked"; // unknown YoE is never hidden
-  if (f.roles.size && !f.roles.has(c.archetype)) return "role type";
-  if (f.presets.size && !(c.presets ?? []).some((p) => f.presets.has(p))) return "preset";
-  if (f.modes.size && !f.modes.has(c.location.mode)) return "work mode";
-  if (f.geos.size && c.location.mode === "remote" && !f.geos.has(c.location.remoteGeo)) return "remote region";
-  if (f.hideUsOnly && c.location.remoteGeo === "us_only") return "US-only remote";
-  if (f.hideUnworkable && c.workable === false) return "not workable for you";
-  if (f.hideAgency && c.agency) return "staffing agency";
-  if (f.hideServices && c.services) return "IT services";
-  if (f.minTrust > 0 && c.trust * 100 < f.minTrust) return "source trust";
-  return null;
-}
 
 /**
  * Jobs — the daily page. Tabs: all your ranked jobs, each saved search as a view, Saved,
@@ -70,6 +76,7 @@ export function FeedView({
   initial,
   initialView = null,
   initialViewData = null,
+  initialFilters = null,
   views = [],
   progress: initialProgress,
 }: {
@@ -77,6 +84,8 @@ export function FeedView({
   initialView?: string | null;
   /** the saved-search view's cards + hidden counts, when the page opened on one */
   initialViewData?: FeedData | null;
+  /** URL-derived filter defaults parsed on the server */
+  initialFilters?: SerializedFeedFilters | null;
   views?: Array<{ id: string; name: string }>;
   progress: SetupProgress;
 }) {
@@ -88,7 +97,8 @@ export function FeedView({
     initialViewData ? { total: initialViewData.stats.hiddenTotal ?? 0, by: initialViewData.stats.hidden ?? {} } : null,
   );
   const [loadingTab, setLoadingTab] = useState(false);
-  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [filters, setFilters] = useState<FeedFilters>(() => hydrateFilters(initialFilters));
   // ordering, not filtering: spread the list across companies (≤3 per 20), or score order only
   const [scoreOrder, setScoreOrder] = useState(false);
   useEffect(() => {
@@ -133,10 +143,7 @@ export function FeedView({
     setTab(t);
     setSelected(0);
     setViewHidden(null);
-    if (t.kind === "all") {
-      window.history.replaceState(null, "", "/");
-      return;
-    }
+    if (t.kind === "all") return;
     setLoadingTab(true);
     try {
       const url = t.kind === "view" ? `/api/postings?search=${encodeURIComponent(t.id)}` : `/api/postings?view=${t.kind === "saved" ? "bookmarks" : "archived"}`;
@@ -145,14 +152,43 @@ export function FeedView({
       setTabCards((s) => ({ ...s, [tabKey(t)]: (d.cards as FeedCard[]) ?? [] }));
       if (t.kind === "view") {
         setViewHidden({ total: d.hiddenTotal ?? 0, by: d.hidden ?? {} });
-        window.history.replaceState(null, "", `/?view=${encodeURIComponent(t.id)}`);
-      } else window.history.replaceState(null, "", "/");
+      }
     } finally {
       setLoadingTab(false);
     }
   }, []);
 
   const baseCards = tab.kind === "all" ? data.cards : tabCards[tabKey(tab)] ?? [];
+  const fxTable = useMemo(() => toFxTable(data.pay?.fx), [data.pay?.fx]);
+  const payPeriod = data.pay?.period ?? "year";
+  const sliderCurrency = useMemo(
+    () => effectiveSliderCurrency(filters, data.pay, baseCards),
+    [filters.payCurrency, filters.currencies, data.pay, baseCards],
+  );
+  const sliderTicks = useMemo(() => salarySliderTicks(sliderCurrency, fxTable), [sliderCurrency, fxTable]);
+  const sliderTickIndex = useMemo(() => nearestSalaryTickIndex(filters.minPay, sliderTicks), [filters.minPay, sliderTicks]);
+  const currencyChoices = useMemo(
+    () => sliderCurrencyChoices(data.pay, baseCards, sliderCurrency),
+    [data.pay, baseCards, sliderCurrency],
+  );
+  const nextSliderCurrency =
+    currencyChoices[(currencyChoices.indexOf(sliderCurrency) + 1) % Math.max(1, currencyChoices.length)] ??
+    (sliderCurrency === "INR" ? "USD" : "INR");
+
+  // Keep URL query params synced with active tab & pay/currency filters so reload / Back preserves them
+  const didMountUrl = useRef(false);
+  useEffect(() => {
+    if (!didMountUrl.current) {
+      didMountUrl.current = true;
+      return;
+    }
+    const qs = serializeFilterParams(tab, filters, sliderCurrency);
+    const nextUrl = qs ? `/?${qs}` : "/";
+    const currentUrl = window.location.pathname + window.location.search;
+    if (currentUrl !== nextUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  }, [tab, filters, sliderCurrency]);
 
   // ── filters as a view: count what they hide, per reason ──
   // then the ORDER: by default no company fills the page (at most 3 in any 20 cards, the
@@ -162,7 +198,7 @@ export function FeedView({
     const shown: FeedCard[] = [];
     const by: Record<string, number> = {};
     for (const c of baseCards) {
-      const why = hiddenBy(c, filters);
+      const why = hiddenBy(c, filters, sliderCurrency, fxTable);
       if (why) by[why] = (by[why] ?? 0) + 1;
       else shown.push(c);
     }
@@ -171,10 +207,42 @@ export function FeedView({
     // "+N more at Acme further down" on a company's last card in the first screenful
     const more = spread ? moreBelow(ordered, (c) => diversifyKey(c.company), DIVERSIFY_WINDOW) : new Map<number, number>();
     return { cards: ordered, hidden: by, more };
-  }, [baseCards, filters, scored, scoreOrder]);
+  }, [baseCards, filters, sliderCurrency, fxTable, scored, scoreOrder]);
   const hiddenTotal = Object.values(hidden).reduce((a, b) => a + b, 0);
-  const filtersOn = hiddenTotal > 0 || JSON.stringify(filters, (_k, v) => (v instanceof Set ? [...v] : v)) !== JSON.stringify(NO_FILTERS, (_k, v) => (v instanceof Set ? [...v] : v));
+  const filtersOn = hiddenTotal > 0 || hasActiveFilters(filters);
+  // Reset progressive render window when switching tabs or filters so UI stays instant
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [tab, filters, scoreOrder]);
+  // Expand window automatically if keyboard navigation approaches the end of rendered cards
+  useEffect(() => {
+    if (kbdActive && selected >= visibleCount - 4 && visibleCount < cards.length) {
+      setVisibleCount((n) => Math.min(cards.length, n + PAGE_SIZE));
+    }
+  }, [kbdActive, selected, visibleCount, cards.length]);
+  const visibleCards = useMemo(() => cards.slice(0, visibleCount), [cards, visibleCount]);
+  const remainingCards = Math.max(0, cards.length - visibleCards.length);
   // offer only the chips that can hide something in YOUR jobs (no region-specific defaults)
+  const currencyCounts = useMemo(() => {
+    const counts: Record<CurrencyBucket, number> = { USD: 0, INR: 0, OTHER: 0 };
+    for (const c of baseCards) {
+      const b = currencyBucketOf(c);
+      if (b) counts[b]++;
+    }
+    return counts;
+  }, [baseCards]);
+  const presentCurrencyBuckets = CURRENCY_BUCKETS.filter((b) => currencyCounts[b] > 0);
+  const showCurrencyFilter = presentCurrencyBuckets.length > 1 || filters.currencies.size > 0;
+  const companyTypeCounts = useMemo(() => {
+    const counts: Record<CompanyTypeFilter, number> = { startup: 0, corporate: 0 };
+    for (const c of baseCards) {
+      if (c.companyType === "startup") counts.startup++;
+      else if (c.companyType === "corporate") counts.corporate++;
+    }
+    return counts;
+  }, [baseCards]);
+  const showCompanyTypeFilter =
+    companyTypeCounts.startup > 0 || companyTypeCounts.corporate > 0 || filters.companyTypes.size > 0;
   const presentGeos = useMemo(() => new Set(baseCards.filter((c) => c.location.mode === "remote").map((c) => c.location.remoteGeo)), [baseCards]);
   const present = useMemo(
     () => ({
@@ -186,6 +254,35 @@ export function FeedView({
     [baseCards],
   );
   const feedPresets = useMemo(() => [...new Set(baseCards.flatMap((c) => c.presets ?? []))].sort(), [baseCards]);
+  const resumeWinCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of baseCards) {
+      const slug = c.bestResume?.slug?.toLowerCase();
+      if (slug) counts.set(slug, (counts.get(slug) ?? 0) + 1);
+    }
+    return counts;
+  }, [baseCards]);
+  const actionCounts = useMemo(() => {
+    const counts: Record<ResumeActionFilter, number> = { use_as_is: 0, tailor: 0, gap: 0 };
+    for (const c of baseCards) {
+      const act = c.bestResume?.advice?.action;
+      if (act && act in counts) counts[act]++;
+    }
+    return counts;
+  }, [baseCards]);
+  const feedResumes = useMemo(() => {
+    const known = (data.resumes ?? []).map((r) => ({ slug: r.slug.toLowerCase(), label: r.slug, name: r.name }));
+    const seen = new Set(known.map((r) => r.slug));
+    for (const slug of filters.resumes) {
+      if (!seen.has(slug)) {
+        seen.add(slug);
+        known.push({ slug, label: slug, name: slug });
+      }
+    }
+    return known;
+  }, [data.resumes, filters.resumes]);
+  const showResumeFilter = feedResumes.length > 0 || filters.resumes.size > 0 || filters.resumeActions.size > 0;
+  const hasAnyAdvice = actionCounts.use_as_is + actionCounts.tailor + actionCounts.gap > 0 || filters.resumeActions.size > 0;
 
   // ── sync: start in the background, poll progress, swap the jobs in when done ──
   const reloadFeed = useCallback(async () => {
@@ -259,6 +356,14 @@ export function FeedView({
     }
   }
 
+  async function markApplied(card: FeedCard) {
+    if (card.applied) return;
+    patchCard(card.id, (c) => ({ ...c, applied: true }));
+    await send("/api/applications", { postingId: card.id, status: "applied" });
+    flash(`Marked “${card.title}” at ${card.company} as applied.`);
+    setProgress((p) => ({ ...p, steps: p.steps.map((s) => (s.id === "track" ? { ...s, done: true } : s)) }));
+  }
+
   async function hide(card: FeedCard) {
     const next = !card.archived;
     await send("/api/postings/archive", { postingId: card.id }, next ? "POST" : "DELETE");
@@ -300,10 +405,13 @@ export function FeedView({
           if (card && kbdActive) go(`/jobs/${card.id}`);
           break;
         case "t":
-          if (card) go(`/tailor/${card.id}`);
+          if (card) go(card.bestResume?.slug ? `/tailor/${card.id}?base=${encodeURIComponent(card.bestResume.slug)}` : `/tailor/${card.id}`);
           break;
         case "a":
-          if (card) go(`/jobs/${card.id}#apply`);
+          if (card) {
+            if (card.applyUrl) window.open(card.applyUrl, "_blank", "noopener,noreferrer");
+            else go(`/jobs/${card.id}#apply`);
+          }
           break;
         case "s":
           if (card) void save(card);
@@ -330,12 +438,16 @@ export function FeedView({
     document.querySelector(`[data-card-id="${cards[selected]?.id}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected, cards, kbdActive]);
 
-  const toggleSet = (key: "presets" | "roles" | "modes" | "geos", v: string) =>
+  const toggleSet = (key: "presets" | "roles" | "modes" | "geos" | "resumes" | "resumeActions" | "companyTypes", v: string) =>
     setFilters((f) => {
       const next = new Set(f[key]);
       next.has(v) ? next.delete(v) : next.add(v);
       return { ...f, [key]: next };
     });
+  const toggleCurrency = (bucket: CurrencyBucket) =>
+    setFilters((f) => toggleCurrencyFilter(f, bucket, data.pay, baseCards));
+  const cycleSliderCurrency = () =>
+    setFilters((f) => switchSliderCurrency(f, nextSliderCurrency, data.pay, baseCards));
 
   const tabs: Array<{ tab: Tab; label: string }> = [
     { tab: { kind: "all" }, label: scored ? "All jobs" : "Latest jobs" },
@@ -349,14 +461,13 @@ export function FeedView({
   const dueFollowUps = progress.applications.dueFollowUps;
   const lastSync = progress.corpus.lastSyncAt;
   // how many filters are narrowing the list — shown on the mobile "Filters" button
-  const activeFilters =
-    filters.presets.size + filters.roles.size + filters.modes.size + filters.geos.size + (filters.minScore > 0 ? 1 : 0) + (filters.maxYears > 0 ? 1 : 0) +
-    (filters.hideUsOnly ? 1 : 0) + (filters.hideServices ? 1 : 0) + (filters.hideAgency ? 1 : 0) + (filters.hideUnworkable ? 1 : 0) + (filters.minTrust > 0 ? 1 : 0);
+  const activeFilters = countActiveFilters(filters);
   const tabOptions = tabs.map((t) => ({ id: tabKey(t.tab), label: t.label }));
   const pickTab = (key: string) => {
     const t = tabs.find((x) => tabKey(x.tab) === key);
     if (t) void loadTab(t.tab);
   };
+  const maxSliderTick = sliderTicks[sliderTicks.length - 1] ?? 0;
 
   return (
     <div className="feed-layout">
@@ -364,7 +475,7 @@ export function FeedView({
         <div className="rail-group">
           <p className="hint">Filters only hide — scores never change, and the count of what's hidden is shown above the list.</p>
           {filtersOn && (
-            <Button size="sm" variant="ghost" onClick={() => setFilters(NO_FILTERS)}>
+            <Button size="sm" variant="ghost" onClick={() => setFilters(emptyFilters())}>
               clear filters
             </Button>
           )}
@@ -386,6 +497,166 @@ export function FeedView({
               onChange={(e) => setFilters((f) => ({ ...f, minScore: +e.target.value }))}
             />
           </div>
+        )}
+
+        {showResumeFilter && (
+          <fieldset className="rail-group">
+            <legend>best résumé</legend>
+            <div className="chip-row">
+              {feedResumes.map((r) => {
+                const count = resumeWinCounts.get(r.slug) ?? 0;
+                return (
+                  <Chip
+                    key={r.slug}
+                    on={filters.resumes.has(r.slug)}
+                    onClick={() => toggleSet("resumes", r.slug)}
+                    title={`${r.name} — winning résumé on ${count} job${count === 1 ? "" : "s"} in this list`}
+                  >
+                    {r.label} <span className="chip__count">{count}</span>
+                  </Chip>
+                );
+              })}
+            </div>
+            {hasAnyAdvice && (
+              <div className="rail-sub" aria-label="Apply readiness">
+                <span className="rail-sub__label">apply readiness</span>
+                <div className="chip-row">
+                  {RESUME_ACTION_OPTIONS.map((opt) => {
+                    const count = actionCounts[opt.id];
+                    return (
+                      <Chip
+                        key={opt.id}
+                        on={filters.resumeActions.has(opt.id)}
+                        onClick={() => toggleSet("resumeActions", opt.id)}
+                        title={`${opt.title} (${count} in this list)`}
+                      >
+                        {opt.label} <span className="chip__count">{count}</span>
+                      </Chip>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </fieldset>
+        )}
+
+        <div className="rail-group">
+          <div className="rail-group__label">
+            <label htmlFor="f-min-pay">min pay</label>
+            <span className="rail-group__head-end">
+              {currencyChoices.length > 1 && (
+                <button
+                  type="button"
+                  className="slider-cur-btn"
+                  onClick={cycleSliderCurrency}
+                  aria-label={`Switch min pay currency from ${sliderCurrency} to ${nextSliderCurrency}`}
+                  title={`Slider in ${sliderCurrency} — click to switch to ${nextSliderCurrency}`}
+                >
+                  {currencySymbol(sliderCurrency) ?? sliderCurrency}
+                </button>
+              )}
+              <span className="slider-val">
+                {filters.minPay === 0 ? "any" : `≥ ${formatAmount(filters.minPay, sliderCurrency, payPeriod)}`}
+              </span>
+            </span>
+          </div>
+          <input
+            id="f-min-pay"
+            type="range"
+            min={0}
+            max={sliderTicks.length - 1}
+            step={1}
+            value={sliderTickIndex}
+            aria-valuetext={filters.minPay === 0 ? "any" : `at least ${formatAmount(filters.minPay, sliderCurrency, payPeriod)}`}
+            onChange={(e) => {
+              const idx = +e.target.value;
+              setFilters((f) => ({ ...f, minPay: sliderTicks[idx] ?? 0 }));
+            }}
+            title="Hide jobs whose upper pay band falls below this minimum. Unpriced jobs stay shown by default."
+          />
+          <div className="slider-meta" aria-hidden="true">
+            <span>any</span>
+            <span>{payPeriod === "month" ? formatAmount(maxSliderTick, sliderCurrency, "month") : formatSalary(maxSliderTick, sliderCurrency)}</span>
+          </div>
+          <div className="chip-row">
+            <Chip
+              on={filters.statedPayOnly}
+              onClick={() => setFilters((f) => ({ ...f, statedPayOnly: !f.statedPayOnly }))}
+              title="Show only postings that state a pay range (hides estimates and unpriced roles)"
+            >
+              stated pay only
+            </Chip>
+            {!filters.statedPayOnly && (
+              <Chip
+                on={filters.hideUnpriced}
+                onClick={() => setFilters((f) => ({ ...f, hideUnpriced: !f.hideUnpriced }))}
+                title="Hide jobs with neither stated pay nor a model estimate"
+              >
+                hide unpriced
+              </Chip>
+            )}
+          </div>
+          {filters.minPay > 0 && !filters.statedPayOnly && !filters.hideUnpriced && (
+            <p className="hint">Unpriced jobs stay shown; estimates check upper band.</p>
+          )}
+        </div>
+
+        {showCurrencyFilter && (
+          <fieldset className="rail-group">
+            <legend>pay currency</legend>
+            <div className="chip-row">
+              {(currencyCounts.USD > 0 || currencyCounts.INR > 0 || filters.currencies.has("USD")) && (
+                <Chip
+                  on={filters.currencies.has("USD")}
+                  onClick={() => toggleCurrency("USD")}
+                  title={`Jobs priced in USD (${currencyCounts.USD} in this list)`}
+                >
+                  USD ($)
+                </Chip>
+              )}
+              {(currencyCounts.INR > 0 || currencyCounts.USD > 0 || filters.currencies.has("INR")) && (
+                <Chip
+                  on={filters.currencies.has("INR")}
+                  onClick={() => toggleCurrency("INR")}
+                  title={`Jobs priced in INR (${currencyCounts.INR} in this list)`}
+                >
+                  INR (₹)
+                </Chip>
+              )}
+              {(currencyCounts.OTHER > 0 || filters.currencies.has("OTHER")) && (
+                <Chip
+                  on={filters.currencies.has("OTHER")}
+                  onClick={() => toggleCurrency("OTHER")}
+                  title={`Jobs priced in other currencies such as EUR, GBP, CAD, AUD, SGD (${currencyCounts.OTHER} in this list)`}
+                >
+                  Other
+                </Chip>
+              )}
+            </div>
+          </fieldset>
+        )}
+
+        {showCompanyTypeFilter && (
+          <fieldset className="rail-group">
+            <legend>company type</legend>
+            <div className="chip-row">
+              {COMPANY_TYPES.map((ct) => (
+                <Chip
+                  key={ct}
+                  on={filters.companyTypes.has(ct)}
+                  onClick={() => toggleSet("companyTypes", ct)}
+                  title={
+                    ct === "startup"
+                      ? `VC-backed, YC, early & growth-stage startups (${companyTypeCounts.startup} in this list)`
+                      : `Established public tech, MNCs, banks & enterprise companies (${companyTypeCounts.corporate} in this list)`
+                  }
+                >
+                  {ct === "startup" ? "Startup" : "Corporate"}
+                  {companyTypeCounts[ct] > 0 && <span className="chip__count"> {companyTypeCounts[ct]}</span>}
+                </Chip>
+              ))}
+            </div>
+          </fieldset>
         )}
 
         <div className="rail-group">
@@ -639,7 +910,7 @@ export function FeedView({
                 .join(", ")}
               )
             </span>
-            <Button size="sm" variant="ghost" onClick={() => setFilters(NO_FILTERS)}>
+            <Button size="sm" variant="ghost" onClick={() => setFilters(emptyFilters())}>
               clear filters
             </Button>
           </p>
@@ -672,13 +943,41 @@ export function FeedView({
             <Skeleton lines={4} />
           </div>
         ) : cards.length === 0 ? (
-          <FeedEmpty tab={tab} hiddenTotal={hiddenTotal} corpusEmpty={corpusEmpty} syncing={syncing} scored={scored} onClear={() => setFilters(NO_FILTERS)} onSync={syncNow} />
+          <FeedEmpty tab={tab} hiddenTotal={hiddenTotal} corpusEmpty={corpusEmpty} syncing={syncing} scored={scored} onClear={() => setFilters(emptyFilters())} onSync={syncNow} />
         ) : (
-          <div className="feed">
-            {cards.map((c, i) => (
-              <MatchCard key={c.id} card={c} index={i} scored={scored} selected={kbdActive && i === selected} onSave={save} onHide={hide} moreAtCompany={more.get(i) ?? 0} />
-            ))}
-          </div>
+          <>
+            <div className="feed">
+              {visibleCards.map((c, i) => (
+                <MatchCard
+                  key={c.id}
+                  card={c}
+                  index={i}
+                  scored={scored}
+                  selected={kbdActive && i === selected}
+                  userYoe={data.pay?.userYoe ?? null}
+                  onSave={save}
+                  onHide={hide}
+                  onMarkApplied={markApplied}
+                  moreAtCompany={more.get(i) ?? 0}
+                />
+              ))}
+            </div>
+            {remainingCards > 0 && (
+              <div className="feed-more" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "0.75rem", marginTop: "1.25rem", padding: "0.75rem 0" }}>
+                <span className="hint">
+                  Showing {visibleCards.length} of {cards.length}
+                </span>
+                <Button variant="secondary" size="sm" onClick={() => setVisibleCount((n) => Math.min(cards.length, n + PAGE_SIZE))}>
+                  Show {Math.min(PAGE_SIZE, remainingCards)} more
+                </Button>
+                {remainingCards > PAGE_SIZE && (
+                  <Button variant="ghost" size="sm" onClick={() => setVisibleCount(cards.length)}>
+                    Show all ({remainingCards} remaining)
+                  </Button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

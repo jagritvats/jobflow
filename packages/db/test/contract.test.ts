@@ -356,6 +356,64 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(await repo.listEvidence(t1)).toHaveLength(0);
   });
 
+  it("knowledge docs are per tenant, upsert by id and round-trip kind, enabled and sourceKey", async () => {
+    const [t1, t2] = [await newTenant(), await newTenant()];
+    const d1 = { id: randomUUID(), tenantId: t1, title: "Experience", body: "## Payments\nOwned the ledger.", tags: ["story"], kind: "notes" as const, enabled: true, sourceKey: "file:2-experience", updatedAt: new Date() };
+    const d2 = { ...d1, id: randomUUID(), title: "Wording rules", body: "- owned, never main", kind: "rules" as const, enabled: false, sourceKey: null };
+    await repo.saveKnowledge(d1);
+    await repo.saveKnowledge(d2);
+    await repo.saveKnowledge({ ...d1, body: "edited" });
+    await repo.saveKnowledge({ ...d1, tenantId: t2, title: "hijack" }); // a foreign tenant can't take an id over
+
+    const l1 = (await repo.listKnowledge(t1)).sort((a, b) => a.title.localeCompare(b.title));
+    expect(l1.map((d) => d.title)).toEqual(["Experience", "Wording rules"]);
+    expect(l1[0]).toMatchObject({ body: "edited", tags: ["story"], kind: "notes", enabled: true, sourceKey: "file:2-experience" });
+    expect(l1[1]).toMatchObject({ kind: "rules", enabled: false, sourceKey: null });
+    expect(await repo.listKnowledge(t2)).toHaveLength(0);
+
+    await repo.deleteKnowledge(t2, d1.id); // wrong tenant → no-op
+    expect(await repo.listKnowledge(t1)).toHaveLength(2);
+    await repo.deleteKnowledge(t1, d1.id);
+    expect((await repo.listKnowledge(t1)).map((d) => d.title)).toEqual(["Wording rules"]);
+  });
+
+  it("resumes are per tenant, upsert by slug/id, switch default, and persist on match rows", async () => {
+    const [t1, t2] = [await newTenant(), await newTenant()];
+    const now = new Date();
+    const r1 = {
+      id: randomUUID(), tenantId: t1, slug: "backend", name: "Backend SDE-2",
+      category: "backend" as const, tags: ["java"], targetArchetypes: ["backend" as const],
+      skills: ["java", "kafka"], resumeText: "Java backend", resumeLatex: "\\documentclass{article}",
+      resumeFile: null, embedding: [0.1, 0.2], isDefault: true, createdAt: now, updatedAt: now,
+    };
+    const r2 = { ...r1, id: randomUUID(), slug: "ai", name: "AI Systems", category: "ai" as const, isDefault: false, skills: ["python", "llm"] };
+    const s1 = await repo.saveResume(r1);
+    const s2 = await repo.saveResume(r2);
+    // re-saving by slug updates in place
+    await repo.saveResume({ ...r1, id: randomUUID(), name: "Backend Updated" });
+    // foreign tenant cannot hijack id
+    await repo.saveResume({ ...s1, tenantId: t2, slug: "hijack", name: "Hijack" });
+
+    const list1 = await repo.listResumes(t1);
+    expect(list1).toHaveLength(2);
+    expect(list1[0]?.slug).toBe("backend");
+    expect(list1[0]?.name).toBe("Backend Updated");
+    expect(list1[0]?.embedding).toEqual([0.1, 0.2]);
+    expect((await repo.getResumeBySlug(t1, "AI"))?.id).toBe(s2.id);
+
+    await repo.setDefaultResume(t1, s2.id);
+    const afterDefault = await repo.listResumes(t1);
+    expect(afterDefault[0]?.slug).toBe("ai");
+    expect(afterDefault[0]?.isDefault).toBe(true);
+    expect(afterDefault[1]?.isDefault).toBe(false);
+
+    // wrong tenant delete is a no-op
+    await repo.deleteResume(t2, s1.id);
+    expect(await repo.listResumes(t1)).toHaveLength(2);
+    await repo.deleteResume(t1, s1.id);
+    expect((await repo.listResumes(t1)).map((r) => r.slug)).toEqual(["ai"]);
+  });
+
   it("config round-trips the discovery preset, disabled preset feeds and the LLM key", async () => {
     const [t1, t2] = [await newTenant(), await newTenant()];
     await repo.saveConfig(configFor(t1, { discoveryPreset: "eu-uk", discoveryPresets: ["eu-uk", "global-remote"], presetFeedsDisabled: ["telegram", "hn"] }));

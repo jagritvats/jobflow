@@ -320,6 +320,32 @@ export const Evidence = z.object({
 });
 export type Evidence = z.infer<typeof Evidence>;
 
+/**
+ * Knowledge base: the candidate's own long-form notes (full experience story, projects,
+ * research, answer bank, positioning). Like the Evidence Bank it is THEIR material, so
+ * generation may draw on it, rephrased, never extended (invariant #3). Unlike evidence it is free-form
+ * Markdown, so generation gets the job-relevant chunks (`selectKnowledge`), not all of it.
+ * `kind: "rules"` docs are the candidate's wording rules: always sent whole, followed
+ * exactly, never quoted as material.
+ */
+export const KnowledgeKind = z.enum(["notes", "rules"]);
+export type KnowledgeKind = z.infer<typeof KnowledgeKind>;
+export const KnowledgeDoc = z.object({
+  id: uuid,
+  tenantId: uuid,
+  title: z.string(),
+  /** Markdown */
+  body: z.string().default(""),
+  tags: z.array(z.string()).default([]),
+  kind: KnowledgeKind.default("notes"),
+  /** only enabled docs reach generation (a private note can stay in the base, unused) */
+  enabled: z.boolean().default(true),
+  /** stable key from an import (e.g. the source file's name) so a re-import updates in place */
+  sourceKey: z.string().nullable().default(null),
+  updatedAt: ts,
+});
+export type KnowledgeDoc = z.infer<typeof KnowledgeDoc>;
+
 // ── Profile + prefs (§5, §11) ──
 /** Contact / identity used by the local form-filler (§7.1). Never invented — only
  *  what you put here is typed into a form, and it always stops at the review gate. */
@@ -348,6 +374,19 @@ export const PayDisplay = z.object({
 });
 export type PayDisplay = z.infer<typeof PayDisplay>;
 
+/**
+ * How many cards one feed page shows (web Jobs; callers passing their own limit win). A VIEW
+ * cap, never a filter: every posting is still scored and stored (invariant #4).
+ */
+export const DEFAULT_FEED_SIZE = 80;
+export const FEED_SIZE_MIN = 10;
+export const FEED_SIZE_MAX = 500;
+export const FeedSize = z
+  .number()
+  .int("feed size is a whole number")
+  .min(FEED_SIZE_MIN, `feed size is at least ${FEED_SIZE_MIN}`)
+  .max(FEED_SIZE_MAX, `feed size is at most ${FEED_SIZE_MAX}`);
+
 export const ProfilePrefs = z.object({
   /** ANNUAL, in `currency` */
   salaryFloor: z.number().default(0),
@@ -371,6 +410,8 @@ export const ProfilePrefs = z.object({
   remoteGeoOk: z.array(RemoteGeo).default(["worldwide"]),
   relocate: z.boolean().default(false),
   targetArchetypes: z.array(RoleArchetype).default([]),
+  /** cards per feed page; profiles saved before this existed (or with a bad value) read the default */
+  feedSize: FeedSize.default(DEFAULT_FEED_SIZE).catch(DEFAULT_FEED_SIZE),
 });
 export type ProfilePrefs = z.infer<typeof ProfilePrefs>;
 
@@ -394,6 +435,73 @@ export const Profile = z.object({
 });
 export type Profile = z.infer<typeof Profile>;
 
+// ── Resume — one named base résumé variant per tenant (backend / ai / startup / platform …) ──
+export const ResumeCategory = z.enum([
+  "backend",
+  "ai",
+  "startup",
+  "platform",
+  "frontend",
+  "fullstack",
+  "data",
+  "mobile",
+  "custom",
+]);
+export type ResumeCategory = z.infer<typeof ResumeCategory>;
+
+export const Resume = z.object({
+  id: uuid,
+  tenantId: uuid,
+  /** short unique handle per tenant, e.g. "backend", "ai", "startup", "platform". */
+  slug: z.string().min(1),
+  /** human display label, e.g. "Backend SDE-2". */
+  name: z.string().min(1),
+  category: ResumeCategory.default("custom"),
+  tags: z.array(z.string()).default([]),
+  /** role archetypes this résumé targets; empty falls back to profile.prefs.targetArchetypes. */
+  targetArchetypes: z.array(RoleArchetype).default([]),
+  /** canonical skills highlighted on this résumé; empty falls back to extracted/profile skills. */
+  skills: z.array(z.string()).default([]),
+  /** plain text of this base résumé (extracted from file or rendered from LaTeX/workspace). */
+  resumeText: z.string().default(""),
+  /** raw LaTeX source of this base résumé (optional; used for LaTeX tailoring). */
+  resumeLatex: z.string().default(""),
+  /** uploaded/compiled base file stored outside the repo tree, if any. */
+  resumeFile: StoredFile.nullable().default(null),
+  /** cached embedding vector for semantic matching against JDs. */
+  embedding: z.array(z.number()).nullable().default(null),
+  isDefault: z.boolean().default(false),
+  createdAt: ts,
+  updatedAt: ts,
+});
+export type Resume = z.infer<typeof Resume>;
+
+export const ResumeAdviceAction = z.enum(["use_as_is", "tailor", "gap"]);
+export type ResumeAdviceAction = z.infer<typeof ResumeAdviceAction>;
+
+export const ResumeAdvice = z.object({
+  action: ResumeAdviceAction,
+  resumeSlug: z.string(),
+  resumeName: z.string(),
+  score: z.number(),
+  runnerUp: z
+    .object({
+      slug: z.string(),
+      name: z.string(),
+      score: z.number(),
+    })
+    .nullable()
+    .default(null),
+  coveredSkills: z.array(z.string()).default([]),
+  /** JD skills missing from the winning résumé that genuinely exist in another résumé, Evidence Bank or KB. */
+  addableSkills: z.array(z.string()).default([]),
+  /** JD skills absent from all of the candidate's material (honest gap — tailoring won't invent them). */
+  missingSkills: z.array(z.string()).default([]),
+  coveragePct: z.number().nullable().default(null),
+  summary: z.string(),
+});
+export type ResumeAdvice = z.infer<typeof ResumeAdvice>;
+
 // ── Generation — a cached, evidence-grounded draft (resume variants / answers, §4) ──
 /** `resume` content is JSON.stringify(ResumeVariants); `cover_letter` is JSON of
  *  {text, note}; the rest are plain text (a .tex / Markdown document, or an answer). */
@@ -416,6 +524,8 @@ export const Generation = z.object({
   tenantId: uuid,
   /** null = generic (settings drafts); set = tailored to a specific posting. */
   postingId: uuid.nullable().default(null),
+  /** which base résumé this draft was generated from (null = legacy profile masterResume). */
+  baseResumeId: uuid.nullable().optional(),
   kind: GenerationKind,
   /** the question text, for free-form answers (part of the cache slot key). */
   prompt: z.string().default(""),
@@ -483,6 +593,13 @@ export const Match = z.object({
   stackNote: z.string().nullable().default(null),
   levelNote: z.string().nullable().default(null),
   redFlags: z.array(z.string()).default([]),
+  /** winning base résumé when the tenant has multiple résumés (null = single-profile mode). */
+  resumeId: uuid.nullable().optional(),
+  resumeSlug: z.string().nullable().optional(),
+  /** per-résumé score map keyed by résumé slug, e.g. { backend: 84, ai: 91, startup: 79 }. */
+  resumeScores: z.record(z.number()).nullable().optional(),
+  /** honest apply advice: apply as-is, tailor (pulling in known skills), or genuine gap. */
+  resumeAdvice: ResumeAdvice.nullable().optional(),
   generatedAt: ts,
 });
 export type Match = z.infer<typeof Match>;
@@ -563,6 +680,8 @@ export const Application = z.object({
   appliedVia: z.string().nullable().default(null),
   tailoredResumeUrl: z.string().nullable().default(null),
   resumeVariant: z.string().nullable().default(null),
+  /** chosen or recommended base résumé id for this application (null = default / legacy profile). */
+  baseResumeId: uuid.nullable().optional(),
   answers: z.record(z.string()).default({}),
   submittedAt: ts.nullable().default(null),
   nextAction: z.string().nullable().default(null),

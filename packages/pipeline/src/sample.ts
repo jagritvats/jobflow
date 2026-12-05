@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Evidence, Profile } from "@jobflow/core";
+import { DEFAULT_FEED_SIZE, type Evidence, type Profile } from "@jobflow/core";
 import { DEFAULT_TENANT } from "./seed.js";
 
 /**
@@ -75,6 +75,7 @@ export function sampleProfile(tenantId: string = DEFAULT_TENANT): Profile {
       remoteGeoOk: ["india_ok", "worldwide", "apac_ok"],
       relocate: true,
       targetArchetypes: ["backend", "platform", "infra_devops"],
+      feedSize: DEFAULT_FEED_SIZE,
     },
   };
 }

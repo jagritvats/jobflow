@@ -4,14 +4,14 @@ import {
   latexSectionTitles,
   latexToText,
   splitLatexDocument,
-  type ConnectedContext,
+  type ConnectedContext, type KnowledgeSelection,
   type Evidence,
   type Posting,
   type Profile,
 } from "@jobflow/core";
 import { isOfflineProvider, type LlmProvider } from "./provider.js";
 import { ProviderError } from "./http.js";
-import { HONEST_VOICE, candidateBlock, candidateName, connectedContextBlock, evidenceBlock, jdBlock, selectEvidence } from "./prompts.js";
+import { HONEST_VOICE, candidateBlock, candidateName, connectedContextBlock, knowledgeBlock, evidenceBlock, jdBlock, selectEvidence } from "./prompts.js";
 import { BUILTIN_PREAMBLE, extractLatexBody, markdownToLatex, renderBuiltinResume } from "./latex.js";
 import { looksLikeMarkdownResume, plainResumeToMarkdown, renderBuiltinResumeMarkdown, stripCodeFences } from "./markdown.js";
 
@@ -54,7 +54,8 @@ const TAILORING_STEPS = `HOW TO TAILOR
 2. Rewrite bullets so the most relevant work leads. Use the JD's terminology only where the candidate's material genuinely supports it — describe what they actually built in words this reader recognizes, never claim more.
 3. Reorder bullets within each entry (most relevant first) and order skills so the role's needs come first. Trim bullets that don't help for this role.
 4. If there is a summary or objective, rewrite it in 2–3 lines aimed at this role.
-5. Keep every job, degree, date, and section. Keep the length the same or shorter, so it fits the same number of pages.`;
+5. Keep every job, degree, date, and section. Keep the length the same or shorter, so it fits the same number of pages.
+6. You may bring in work from the KNOWLEDGE BASE or the EVIDENCE BANK that fits this role better than what is there: add it as a bullet under the job or project it belongs to, or as a project, and drop or shorten weaker lines so the length doesn't grow. Use only what that material states, with its numbers exactly as written; never move work to a different employer or date.`;
 
 const LATEX_OUTPUT_RULES = `- Escape LaTeX special characters in text (\\& \\% \\$ \\# \\_). Use LaTeX for symbols ($\\rightarrow$, $\\times$), never raw Unicode arrows or emoji.
 - No markdown fences, no commentary before or after.`;
@@ -75,6 +76,7 @@ export async function tailorResume(
   evidence: Evidence[],
   posting: Posting,
   contexts: ConnectedContext[] = [],
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<ResumeVariants> {
   const relevant = selectEvidence(evidence, posting.jdSkills, 6);
   if (isOfflineProvider(llm)) return offlineVariants(profile, relevant, posting);
@@ -90,7 +92,7 @@ ${jdBlock(posting, 3000)}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}
 
 Return JSON: { "yc_startup": [..], "enterprise": [..], "product": [..], "atsKeywordCoverage": 0..1, "missingKeywords": [..] }`;
 
@@ -146,6 +148,7 @@ export async function tailorResumeLatex(
   evidence: Evidence[],
   posting: Posting,
   contexts: ConnectedContext[] = [],
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<TailoredDoc> {
   const base = (profile.resumeLatex ?? "").trim();
   const split = base ? splitLatexDocument(base) : null;
@@ -190,7 +193,7 @@ ${jdBlock(posting)}
 
 ${candidateBlock(profile, { resume: false })}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}`
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}`
     : `Write the body of a one-page LaTeX résumé for the target role below, from the candidate's material.
 
 CONTENT
@@ -210,7 +213,7 @@ ${jdBlock(posting)}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}`;
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}`;
 
   const raw = await llm.complete({
     ...DOC_CALL,
@@ -252,6 +255,7 @@ export async function tailorResumeMarkdown(
   evidence: Evidence[],
   posting: Posting,
   contexts: ConnectedContext[] = [],
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<TailoredDoc> {
   const resume = resumeText(profile);
   if (isOfflineProvider(llm)) {
@@ -278,7 +282,7 @@ ${jdBlock(posting)}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}`;
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}`;
 
   const raw = await llm.complete({
     ...DOC_CALL,
@@ -307,6 +311,7 @@ export async function writeCoverLetter(
   posting: Posting,
   contexts: ConnectedContext[] = [],
   note = "",
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<string> {
   const relevant = selectEvidence(evidence, posting.jdSkills, 6);
   const name = candidateName(profile);
@@ -324,7 +329,7 @@ ${jdBlock(posting, 3500)}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}`;
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}`;
 
   const raw = await llm.complete({
     ...DOC_CALL,
@@ -349,6 +354,7 @@ export async function answerQuestion(
   posting: Posting,
   question: string,
   contexts: ConnectedContext[] = [],
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<string> {
   const relevant = selectEvidence(evidence, posting.jdSkills, 5);
   const prompt = `Answer this application question for ${posting.companyName}'s ${posting.title} role.
@@ -361,7 +367,7 @@ ${jdBlock(posting, 2500)}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}
 
 Write 120-180 words, first person, the candidate's plain technical voice.`;
 
@@ -385,6 +391,7 @@ export async function answerGeneric(
   evidence: Evidence[],
   question: string,
   contexts: ConnectedContext[] = [],
+  knowledge: KnowledgeSelection | null = null,
 ): Promise<string> {
   const relevant = selectEvidence(evidence, profile.prefs.stackProfile, 5);
   const prompt = `Answer this for the candidate, generically (no specific company).
@@ -394,7 +401,7 @@ QUESTION: ${question}
 
 ${candidateBlock(profile)}
 ${evidenceSection(relevant)}
-${connectedContextBlock(contexts)}
+${connectedContextBlock(contexts)}${knowledgeBlock(knowledge)}
 
 Write 120-180 words, first person, the candidate's plain technical voice.`;
 

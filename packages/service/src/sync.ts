@@ -231,15 +231,14 @@ export async function yourSyncResult(repo: Repository, tenantId: string, since: 
   const profile = await repo.getProfile(tenantId);
   const base = { threshold: NEW_MATCH_SCORE, since: new Date(since).toISOString() };
   if (!profile || !isOnboarded(profile)) return { ranked: false, newMatches: 0, strongMatches: 0, ...base };
-  const matches = await repo.listMatches(tenantId, 5000);
   // a little slack: a posting stored in the same second the run started counts as new
-  const fresh = matches.filter((m) => new Date(m.posting.firstSeen as string | Date).getTime() >= since - 1000);
-  return {
-    ranked: true,
-    newMatches: fresh.filter((m) => m.score >= NEW_MATCH_SCORE).length,
-    strongMatches: fresh.filter((m) => m.score >= STRONG_MATCH_SCORE).length,
-    ...base,
-  };
+  const { newMatches, strongMatches } = await repo.countFreshMatches(
+    tenantId,
+    new Date(since - 1000),
+    NEW_MATCH_SCORE,
+    STRONG_MATCH_SCORE,
+  );
+  return { ranked: true, newMatches, strongMatches, ...base };
 }
 
 /** Everything the sync indicator, panel and Sources history show — as THIS tenant may see it. */

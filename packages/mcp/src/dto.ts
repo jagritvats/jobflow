@@ -18,6 +18,19 @@ export const PayOut = z
   })
   .describe("Pay. Never present an estimate as what the employer offers.");
 
+export const BestResumeOut = z
+  .object({
+    slug: z.string(),
+    name: z.string(),
+    score: z.number(),
+    scores: z.record(z.number()),
+    action: z.enum(["use_as_is", "tailor", "gap"]).nullable(),
+    advice: z.string().nullable(),
+    addableSkills: z.array(z.string()).optional(),
+    missingSkills: z.array(z.string()).optional(),
+  })
+  .describe("winning base résumé, per-résumé score map, and honest apply/tailor/gap advice (present in multi-résumé mode)");
+
 export const JobSummaryOut = z.object({
   id: z.string().describe("posting id — pass it (or a unique prefix of ≥ 4 characters) to get_job, track_application, prepare_application, draft_document"),
   title: z.string(),
@@ -44,6 +57,7 @@ export const JobSummaryOut = z.object({
   alsoPostedFor: z
     .array(z.object({ id: z.string(), place: z.string() }))
     .describe("the same role posted by the same company for other countries (separate reqs, folded under this one); get_job reads each"),
+  bestResume: BestResumeOut.optional(),
 });
 export type JobSummary = z.infer<typeof JobSummaryOut>;
 
@@ -94,6 +108,24 @@ export function summarize(c: FeedCard, scored: boolean): JobSummary {
     agency: c.agency,
     workable: c.workable,
     alsoPostedFor: (c.siblings ?? []).map((x) => ({ id: x.id, place: x.place })),
+    ...(scored && c.bestResume
+      ? {
+          bestResume: {
+            slug: c.bestResume.slug,
+            name: c.bestResume.name,
+            score: c.bestResume.score,
+            scores: c.bestResume.scores,
+            action: c.bestResume.advice?.action ?? null,
+            advice: c.bestResume.advice?.summary ?? null,
+            ...(c.bestResume.advice
+              ? {
+                  addableSkills: c.bestResume.advice.addableSkills,
+                  missingSkills: c.bestResume.advice.missingSkills,
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -110,6 +142,7 @@ export function jobLines(j: JobSummary, i?: number): string {
     j.applied ? "already applied" : null,
   ].filter(Boolean);
   const lines = [head, `   ${meta.join(" · ")}`];
+  if (j.bestResume) lines.push(`   resume: best ${j.bestResume.slug}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`);
   if (j.fitNote) lines.push(`   fit: ${j.fitNote}`);
   if (j.alsoPostedFor.length) lines.push(`   also posted for: ${j.alsoPostedFor.map((x) => `${x.place} (${x.id})`).join(", ")}`);
   if (j.levelNote) lines.push(`   level: ${j.levelNote}`);

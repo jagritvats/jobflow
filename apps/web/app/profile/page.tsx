@@ -1,5 +1,5 @@
 import { blankProfile, isOnboarded } from "@jobflow/pipeline";
-import { tenantProvider } from "@jobflow/service";
+import { listResumes, summarizeResume, tenantProvider } from "@jobflow/service";
 import { isOfflineProvider } from "@jobflow/llm";
 import { pageAuth } from "@/lib/auth";
 import { getRepo, ensureTenant } from "@/lib/repo";
@@ -7,12 +7,14 @@ import { listTailored } from "@/lib/tailor";
 import { listSources } from "@/lib/sources";
 import { AppFrame } from "@/components/AppFrame";
 import { ProfileForm, type GenericDraft } from "@/components/ProfileForm";
+import { ResumesManager } from "@/components/ResumesManager";
 import { SectionNav } from "@/components/ui/SectionNav";
 
 export const dynamic = "force-dynamic";
 
-/** Anchors for the profile form — the ids live on ProfileForm's sections. */
+/** Anchors for the profile form — the ids live on ResumesManager & ProfileForm sections. */
 const PROFILE_SECTIONS = [
+  { id: "resumes", label: "Base résumés" },
   { id: "resume", label: "Résumé" },
   { id: "contact", label: "Contact" },
   { id: "skills", label: "Skills & level" },
@@ -27,12 +29,17 @@ export default async function ProfilePage() {
   const auth = await pageAuth("/profile");
   const repo = await getRepo();
   await ensureTenant(repo, auth.tenantId);
-  const profile = (await repo.getProfile(auth.tenantId)) ?? blankProfile(auth.tenantId);
-  const config = await repo.getConfig(auth.tenantId);
-  const drafts: GenericDraft[] = (await listTailored(auth.tenantId, null))
+  const [profile, config, rawResumes, rawDrafts, sources] = await Promise.all([
+    repo.getProfile(auth.tenantId).then((p) => p ?? blankProfile(auth.tenantId)),
+    repo.getConfig(auth.tenantId),
+    listResumes(repo, auth.tenantId),
+    listTailored(auth.tenantId, null),
+    listSources(auth.tenantId),
+  ]);
+  const drafts: GenericDraft[] = rawDrafts
     .filter((d) => d.kind !== "resume")
     .map((d) => ({ kind: d.kind, text: d.text, model: d.model }));
-  const sources = await listSources(auth.tenantId);
+  const initialResumes = rawResumes.map(summarizeResume);
   const onboarded = isOnboarded(profile);
 
   return (
@@ -52,12 +59,15 @@ export default async function ProfilePage() {
     >
       <div className="settings-layout">
         <SectionNav items={PROFILE_SECTIONS} />
-        <ProfileForm
-          initialProfile={JSON.parse(JSON.stringify(profile))}
-          initialDrafts={drafts}
-          initialSources={sources}
-          llmReady={!isOfflineProvider(tenantProvider(config))}
-        />
+        <div className="settings-main">
+          <ResumesManager initialResumes={initialResumes} />
+          <ProfileForm
+            initialProfile={JSON.parse(JSON.stringify(profile))}
+            initialDrafts={drafts}
+            initialSources={sources}
+            llmReady={!isOfflineProvider(tenantProvider(config))}
+          />
+        </div>
       </div>
     </AppFrame>
   );

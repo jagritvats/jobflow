@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { LlmChoice, activePresets, knownCurrency, type Profile, type TenantConfig } from "@jobflow/core";
+import { DEFAULT_FEED_SIZE, FEED_SIZE_MAX, FEED_SIZE_MIN, FeedSize, LlmChoice, activePresets, knownCurrency, type Profile, type TenantConfig } from "@jobflow/core";
 import { blankProfile, listPresets } from "@jobflow/pipeline";
 import { setPresets, tenantProvider } from "@jobflow/service";
 import type { Ctx } from "../context.js";
@@ -83,6 +83,15 @@ export const KEYS: Record<string, KeyDef> = {
       return { ...p, prefs: { ...p.prefs, display: { ...p.prefs.display, period: r } } };
     },
   }),
+  "feed.size": viaProfile(`cards per web feed page, ${FEED_SIZE_MIN}–${FEED_SIZE_MAX} (default ${DEFAULT_FEED_SIZE}); every posting is still scored`, {
+    reset: String(DEFAULT_FEED_SIZE),
+    get: (p) => String(p.prefs.feedSize),
+    set: (p, v) => {
+      const r = FeedSize.safeParse(Number(v.trim() || DEFAULT_FEED_SIZE));
+      if (!r.success) throw usage(`feed.size must be a whole number from ${FEED_SIZE_MIN} to ${FEED_SIZE_MAX} (got "${v}")`);
+      return { ...p, prefs: { ...p.prefs, feedSize: r.data } };
+    },
+  }),
   "discovery.presets": {
     help: `discovery presets switched on, comma-separated: ${listPresets().map((p) => p.id).join(", ")}`,
     get: (c) => activePresets(c).join(","),
@@ -114,7 +123,7 @@ function keyDef(key: string): KeyDef {
 const shown = (def: KeyDef, v: string) => (def.secret ? mask(v) : v);
 
 export function register(program: Command, ctx: Ctx): void {
-  const cfg = program.command("config").description("settings: generation model + key, form-filler, discovery presets, pay display");
+  const cfg = program.command("config").description("settings: generation model + key, form-filler, discovery presets, pay display, feed size");
   const keysHelp = "\nKeys:\n" + Object.entries(KEYS).map(([k, d]) => `  ${k.padEnd(18)} ${d.help}`).join("\n");
 
   cfg.command("list", { isDefault: true })

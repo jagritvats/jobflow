@@ -1,7 +1,7 @@
 import type { FileStore, Repository } from "@jobflow/db";
 import type { Application } from "@jobflow/core";
 import { isOnboarded } from "@jobflow/pipeline";
-import { buildApplyPlan, type ApplyPlan } from "./apply.js";
+import { buildApplyPlan, type ApplyPlan, type RecommendedResumeSummary } from "./apply.js";
 import { toCards, type FeedCard } from "./feed.js";
 import { listTailored } from "./tailor.js";
 import { ensureTenant } from "./tenant.js";
@@ -19,7 +19,8 @@ export interface JobApplyReadiness {
   applyUrl: string | null;
   /** what to fix before pre-filling, in the order to fix it */
   missing: ApplyGap[];
-  resume: { source: "tailored" | "profile" | "none"; fileName: string | null; exists: boolean };
+  resume: { source: "tailored" | "resume" | "profile" | "none"; fileName: string | null; exists: boolean; resumeSlug?: string | null; resumeName?: string | null };
+  recommendedResume: RecommendedResumeSummary | null;
   coverLetter: boolean;
   /** form fields the filler would type (by name), and the ones left for you at review */
   willFill: string[];
@@ -32,6 +33,8 @@ export interface JobDetail {
   card: FeedCard;
   /** false before onboarding — the card's score is not shown and no fit notes exist */
   scored: boolean;
+  /** candidate's years of experience (null before onboarding) — for salary lookup links */
+  userYoe: number | null;
   description: string;
   requirements: { must: string[]; nice: string[] };
   postedAt: string | null;
@@ -56,7 +59,13 @@ export function applyReadiness(ap: ApplyPlan): JobApplyReadiness {
   return {
     applyUrl: ap.applyUrl,
     missing: ap.missing as ApplyGap[],
-    resume: { source: ap.resume.source, fileName, exists: ap.resume.exists },
+    resume: {
+      source: ap.resume.source,
+      fileName,
+      exists: ap.resume.exists,
+      ...(ap.resume.resumeSlug ? { resumeSlug: ap.resume.resumeSlug, resumeName: ap.resume.resumeName } : {}),
+    },
+    recommendedResume: ap.recommendedResume,
     coverLetter: ap.coverLetter,
     willFill: ap.plan ? ap.plan.fields.map((f) => f.field) : [],
     leftForYou: ap.plan ? ap.plan.unfilled : [],
@@ -80,6 +89,7 @@ export async function getJob(repo: Repository, files: FileStore | null, tenantId
   return {
     card: card!,
     scored: scored && !!match,
+    userYoe: scored && profile ? profile.yoe : null,
     description: posting.jdText,
     requirements: {
       must: posting.requirements.filter((r) => r.strength === "must_have").map((r) => r.skill),

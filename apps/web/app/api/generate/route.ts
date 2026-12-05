@@ -31,6 +31,7 @@ export async function GET(req: Request) {
 const Body = z.object({
   postingId: z.string().uuid().nullable().optional(),
   kind: DraftKind,
+  baseResume: z.string().max(100).nullable().optional(),
   question: z.string().optional(),
   note: z.string().max(4000).optional(),
   force: z.boolean().optional(),

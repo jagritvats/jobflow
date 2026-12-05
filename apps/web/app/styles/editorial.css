@@ -528,6 +528,17 @@
   text-transform: none;
   font-size: var(--fs-xs);
 }
+:where([data-style="editorial"]) .slider-cur-btn {
+  border-color: var(--border-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+}
+:where([data-style="editorial"]) .slider-cur-btn:hover {
+  border-color: var(--text-3);
+  color: var(--text);
+  background: var(--surface-2);
+}
 :where([data-style="editorial"]) .feed-count {
   font-size: var(--fs-sm);
   color: var(--text-3);

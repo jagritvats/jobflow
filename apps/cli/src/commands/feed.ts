@@ -7,7 +7,7 @@ import { ago } from "../output.js";
 import { compLabel, locationLabel, printCards, renderCard } from "../render/card.js";
 import { resolvePosting } from "../refs.js";
 import { presetIds } from "./shared.js";
-import { diversifyByCompany, diversifyKey, moreBelow, type SearchQueryInput } from "@jobflow/core";
+import { ResumeAdviceAction, diversifyByCompany, diversifyKey, moreBelow, type SearchQueryInput } from "@jobflow/core";
 
 export function register(program: Command, ctx: Ctx): void {
   program
@@ -18,59 +18,96 @@ export function register(program: Command, ctx: Ctx): void {
     .option("--search <name>", "view through a saved search (what it hides is counted)")
     .option("--preset <presets>", "only roles tagged with these discovery presets, e.g. india or us,eu-uk")
     .option("--tag <presets>", "same as --preset")
+    .option("--resume <slug>", "only roles where this base résumé won (e.g. ai, backend, startup)")
+    .option("--advice <action>", "only roles with this résumé advice: use_as_is | tailor | gap")
     .option("--format <fmt>", "cards (default) | table")
     .option("--no-diversify", "pure score order (by default no company fills the page: at most 3 per 20 cards, the rest follow)")
-    .action(async (o: { limit: string; minScore?: string; search?: string; preset?: string; tag?: string; format?: string; diversify: boolean }) => {
-      const repo = await ctx.repo();
-      const limit = Math.max(1, Math.min(500, Number(o.limit) || 20));
-      const min = o.minScore != null ? Number(o.minScore) : null;
-      if (min != null && !Number.isFinite(min)) throw usage("--min-score must be a number");
-      const presets = presetIds([o.preset, o.tag].filter((x): x is string => !!x));
-      let view: string | SearchQueryInput | null = null;
-      if (o.search) {
-        const s = await findSearch(repo, ctx.tenantId, o.search);
-        if (!s) throw notFound(`No saved search "${o.search}".`, "See them with `jobflow searches`.");
-        view = presets.length ? { ...s.query, presets } : s.id;
-      } else if (presets.length) view = { presets };
-      // score order from the service; the company spread runs on what this page SHOWS (after
-      // --min-score), so its "≤3 per company in any 20" holds for the cards printed
-      const data = await getFeed(repo, ctx.tenantId, { limit: Math.max(limit * 4, 100), view, bootstrap: false, diversify: false });
-      const scored = data.stats.mode === "ranked";
-      const visible = data.cards.filter((c) => !c.archived && (min == null || c.score >= min));
-      const ordered = o.diversify ? diversifyByCompany(visible, (c) => diversifyKey(c.company), { scoreOf: (c) => c.score }) : visible;
-      const cards = ordered.slice(0, limit);
-      // "+N more at Acme further down": a company's cards the spread (or the page) put below this page
-      const below = moreBelow(ordered, (c) => diversifyKey(c.company), limit);
-      const spreadMoved = o.diversify && cards.some((c, i) => visible[i]?.id !== c.id);
-      ctx.rememberListing("feed", cards.map((c) => c.id));
-      ctx.out.emit({ cards, stats: data.stats }, () => {
-        const out = ctx.out;
-        if (!data.stats.postings) {
-          out.line("Your corpus is empty.");
-          out.hint('Fill it: jobflow sync   (or search live: jobflow search "backend engineer" --remote)');
-          return;
+    .action(
+      async (o: {
+        limit: string;
+        minScore?: string;
+        search?: string;
+        preset?: string;
+        tag?: string;
+        resume?: string;
+        advice?: string;
+        format?: string;
+        diversify: boolean;
+      }) => {
+        const repo = await ctx.repo();
+        const limit = Math.max(1, Math.min(500, Number(o.limit) || 20));
+        const min = o.minScore != null ? Number(o.minScore) : null;
+        if (min != null && !Number.isFinite(min)) throw usage("--min-score must be a number");
+        const resumeFilter = o.resume?.trim().toLowerCase() || null;
+        let adviceFilter: ResumeAdviceAction | null = null;
+        if (o.advice != null) {
+          const normalized = o.advice.trim().toLowerCase().replace(/-/g, "_");
+          const parsed = ResumeAdviceAction.safeParse(normalized);
+          if (!parsed.success) throw usage(`unknown --advice "${o.advice}"`, `Use: ${ResumeAdviceAction.options.join(", ")}`);
+          adviceFilter = parsed.data;
         }
-        if (!scored) out.line(out.yellow("Browse mode — these aren't scored yet. Set up your profile with `jobflow init` to rank them for you."));
-        if (!cards.length) {
-          out.line(min != null ? `No matches at ${min}+ yet.` : "No matches yet.");
-          out.hint(scored ? "Run `jobflow sync` for more postings, or `jobflow rank` after a profile change." : "");
-          return;
-        }
-        const polled = data.stats.lastPolledAt ? ` · last sync ${ago(Math.floor((Date.now() - Date.parse(data.stats.lastPolledAt)) / 86_400_000))}` : "";
-        out.line(out.dim(`top ${cards.length}${scored ? " for you" : " (freshest)"} · ${data.stats.postings} postings in your corpus${polled}`));
-        out.line();
-        printCards(out, cards, { scored, format: o.format, moreBelow: below });
-        if (data.stats.hiddenTotal) {
-          const h = Object.entries(data.stats.hidden ?? {}).filter(([, n]) => n > 0);
-          const what = [o.search ? `"${o.search}"` : null, presets.length ? presets.map((p) => `#${p}`).join(" ") : null].filter(Boolean).join(" + ");
-          out.hint(`${what} hid ${data.stats.hiddenTotal}: ${h.map(([k, n]) => `${k} ${n}`).join(", ")}`);
-        }
-        const folded = cards.reduce((n, c) => n + (c.siblings?.length ?? 0), 0);
-        if (folded) out.hint(`${folded} more posted for other countries are folded under their role's card ("Also posted for …") — jobflow show <id>`);
-        if (spreadMoved) out.hint("spread across companies (at most 3 per 20, scores unchanged) — --no-diversify for pure score order");
-        out.hint("next: jobflow show 1 · jobflow tailor 1 · jobflow apply 1");
-      });
-    });
+        const presets = presetIds([o.preset, o.tag].filter((x): x is string => !!x));
+        let view: string | SearchQueryInput | null = null;
+        if (o.search) {
+          const s = await findSearch(repo, ctx.tenantId, o.search);
+          if (!s) throw notFound(`No saved search "${o.search}".`, "See them with `jobflow searches`.");
+          view = presets.length ? { ...s.query, presets } : s.id;
+        } else if (presets.length) view = { presets };
+        // score order from the service; the company spread runs on what this page SHOWS (after
+        // --min-score / --resume / --advice), so its "≤3 per company in any 20" holds for the cards printed
+        const data = await getFeed(repo, ctx.tenantId, { limit: Math.max(limit * 4, 100), view, bootstrap: false, diversify: false });
+        const scored = data.stats.mode === "ranked";
+        const visible = data.cards.filter(
+          (c) =>
+            !c.archived &&
+            (min == null || c.score >= min) &&
+            (resumeFilter == null || c.bestResume?.slug.toLowerCase() === resumeFilter) &&
+            (adviceFilter == null || c.bestResume?.advice?.action === adviceFilter),
+        );
+        const ordered = o.diversify ? diversifyByCompany(visible, (c) => diversifyKey(c.company), { scoreOf: (c) => c.score }) : visible;
+        const cards = ordered.slice(0, limit);
+        // "+N more at Acme further down": a company's cards the spread (or the page) put below this page
+        const below = moreBelow(ordered, (c) => diversifyKey(c.company), limit);
+        const spreadMoved = o.diversify && cards.some((c, i) => visible[i]?.id !== c.id);
+        ctx.rememberListing("feed", cards.map((c) => c.id));
+        ctx.out.emit({ cards, resumes: data.resumes, stats: data.stats }, () => {
+          const out = ctx.out;
+          if (!data.stats.postings) {
+            out.line("Your corpus is empty.");
+            out.hint('Fill it: jobflow sync   (or search live: jobflow search "backend engineer" --remote)');
+            return;
+          }
+          if (!scored) out.line(out.yellow("Browse mode — these aren't scored yet. Set up your profile with `jobflow init` to rank them for you."));
+          if (!cards.length) {
+            const filters = [
+              min != null ? `score ${min}+` : null,
+              resumeFilter ? `résumé "${resumeFilter}"` : null,
+              adviceFilter ? `advice "${adviceFilter}"` : null,
+            ].filter(Boolean);
+            out.line(filters.length ? `No matches for ${filters.join(" + ")} yet.` : "No matches yet.");
+            if (resumeFilter && data.resumes.length) {
+              out.hint(`Base résumés: ${data.resumes.map((r) => r.slug).join(", ")}`);
+            } else {
+              out.hint(scored ? "Run `jobflow sync` for more postings, or `jobflow rank` after a profile change." : "");
+            }
+            return;
+          }
+          const polled = data.stats.lastPolledAt ? ` · last sync ${ago(Math.floor((Date.now() - Date.parse(data.stats.lastPolledAt)) / 86_400_000))}` : "";
+          out.line(out.dim(`top ${cards.length}${scored ? " for you" : " (freshest)"} · ${data.stats.postings} postings in your corpus${polled}`));
+          out.line();
+          printCards(out, cards, { scored, format: o.format, moreBelow: below });
+          if (data.stats.hiddenTotal) {
+            const h = Object.entries(data.stats.hidden ?? {}).filter(([, n]) => n > 0);
+            const what = [o.search ? `"${o.search}"` : null, presets.length ? presets.map((p) => `#${p}`).join(" ") : null].filter(Boolean).join(" + ");
+            out.hint(`${what} hid ${data.stats.hiddenTotal}: ${h.map(([k, n]) => `${k} ${n}`).join(", ")}`);
+          }
+          const folded = cards.reduce((n, c) => n + (c.siblings?.length ?? 0), 0);
+          if (folded) out.hint(`${folded} more posted for other countries are folded under their role's card ("Also posted for …") — jobflow show <id>`);
+          if (spreadMoved) out.hint("spread across companies (at most 3 per 20, scores unchanged) — --no-diversify for pure score order");
+          out.hint("next: jobflow show 1 · jobflow tailor 1 · jobflow apply 1");
+        });
+      },
+    );
 
   program
     .command("show")
@@ -111,6 +148,19 @@ export function register(program: Command, ctx: Ctx): void {
           kv("skills", posting.jdSkills.join(", "));
           const must = posting.requirements.filter((r) => r.strength === "must_have").map((r) => r.skill);
           if (must.length) kv("must-haves", must.slice(0, 6).join(" · "));
+          if (card!.bestResume) {
+            const br = card!.bestResume;
+            const others = Object.entries(br.scores)
+              .filter(([slug]) => slug !== br.slug)
+              .sort((a, b) => b[1] - a[1])
+              .map(([slug, sc]) => `${slug} ${sc}`);
+            kv("résumé", `Best: ${out.bold(br.slug)} · ${br.score}${others.length ? ` (${others.join(", ")})` : ""}`);
+            if (br.advice) {
+              kv("advice", br.advice.summary);
+              if (br.advice.addableSkills.length) kv("pull in", out.cyan(br.advice.addableSkills.join(", ")));
+              if (br.advice.missingSkills.length) kv("missing", out.yellow(br.advice.missingSkills.join(", ")));
+            }
+          }
           kv("source", `${posting.source} (${posting.atsType}) · first seen ${new Date(posting.firstSeen as string | Date).toISOString().slice(0, 10)}`);
           kv("tracker", app ? `${app.status}${app.nextAction ? ` · next: ${app.nextAction}` : ""}` : "not tracked");
           if (drafts.length) kv("drafts", drafts.map((d) => `${d.kind}${d.source === "builtin" ? " (builtin)" : ""}${d.stale ? " (stale)" : ""}`).join(", "));

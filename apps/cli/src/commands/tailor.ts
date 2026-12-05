@@ -2,9 +2,9 @@ import { writeFile } from "node:fs/promises";
 import type { Command } from "commander";
 import { COVER_LETTER_ANSWER_KEY } from "@jobflow/core";
 import { isOfflineProvider, markdownToLatex } from "@jobflow/llm";
-import { KIND_QUESTION, attachTailoredPdf, compileLatex, generateTailored, tenantProvider, trackApplication, type DraftKind } from "@jobflow/service";
+import { KIND_QUESTION, attachTailoredPdf, compileLatex, generateTailored, resolveResumeVariant, tenantProvider, trackApplication, type DraftKind } from "@jobflow/service";
 import type { Ctx } from "../context.js";
-import { CliError, EXIT, SET_MODEL_HINT, needsSetup, usage } from "../errors.js";
+import { CliError, EXIT, SET_MODEL_HINT, needsSetup, notFound, usage } from "../errors.js";
 import { resolvePosting } from "../refs.js";
 import { requireProfile } from "./shared.js";
 
@@ -40,6 +40,7 @@ const LABEL: Record<DraftKind, string> = {
 
 interface TailorOpts {
   kind: string;
+  base?: string;
   question?: string;
   note?: string;
   out?: string;
@@ -54,6 +55,7 @@ export function register(program: Command, ctx: Ctx): void {
     .description("draft a tailored résumé, cover letter or answer for a posting — grounded in your own material")
     .argument("<ref>", "row number from the last listing, posting id, or id prefix")
     .option("-k, --kind <kind>", `${Object.keys(KINDS).join(" | ")}`, "resume")
+    .option("--base <slug>", "base résumé slug or id to tailor from (default: the job's recommended winning résumé)")
     .option("-q, --question <text>", "the application question (for --kind answer)")
     .option("--note <text>", "cover letter: your own 'why this company' note to build on")
     .option("-o, --out <file>", "write the draft to a file (.pdf with --pdf)")
@@ -85,8 +87,19 @@ Without a model, résumés are built-in templates (labelled "builtin") and prose
       }
       const { posting, kept } = await resolvePosting(ctx, ref);
       if (kept) ctx.out.hint("(saved this search result to your corpus)");
+      if (o.base?.trim()) {
+        const found = await resolveResumeVariant(repo, ctx.tenantId, o.base);
+        if (!found) throw notFound(`No base résumé matches "${o.base}".`, "See your résumés with `jobflow resumes list`.");
+      }
       const spin = ctx.out.spinner(`Drafting the ${LABEL[kind]} for ${posting.title} · ${posting.companyName}${isOfflineProvider(llm) ? " (built-in)" : ` with ${llm.name}`}`);
-      const d = await generateTailored(repo, ctx.tenantId, { postingId: posting.id, kind, question: o.question, note: o.note, force: o.force }).finally(() => spin.stop());
+      const d = await generateTailored(repo, ctx.tenantId, {
+        postingId: posting.id,
+        kind,
+        baseResume: o.base,
+        question: o.question,
+        note: o.note,
+        force: o.force,
+      }).finally(() => spin.stop());
 
       // prose goes onto the application so `jobflow apply` types it into the form
       let attached: string | null = null;
@@ -118,13 +131,32 @@ Without a model, résumés are built-in templates (labelled "builtin") and prose
           d.source === "builtin"
             ? out.yellow("builtin — a deterministic template from your own résumé, not tailored by a model")
             : out.green(`drafted by ${d.model}`);
-        out.note(`${out.bold(LABEL[kind])} · ${posting.title} · ${posting.companyName} · ${label}${d.cached ? out.dim(" · cached") : ""}${d.edited ? out.dim(" · edited") : ""}`);
+        const baseBit = d.baseResumeSlug ? ` · base: ${out.cyan(d.baseResumeSlug)}` : "";
+        out.note(`${out.bold(LABEL[kind])} · ${posting.title} · ${posting.companyName}${baseBit} · ${label}${d.cached ? out.dim(" · cached") : ""}${d.edited ? out.dim(" · edited") : ""}`);
         for (const w of d.warnings) out.warn(w);
         if (!o.out) {
           out.line();
           out.line(text);
           out.line();
         } else out.ok(`wrote ${ctx.userPath(o.out)}`);
+        if (d.lint) {
+          const fit = d.lint.pageFit === "ok" ? out.green("1-page ok") : d.lint.pageFit === "long" ? out.yellow("long — may spill page 2") : out.dim("short");
+          const parts = [
+            `lint: ${d.lint.words} words (${fit})`,
+            d.lint.longBullets ? out.yellow(`${d.lint.longBullets} long bullet(s)`) : null,
+            d.lint.keywordCoverage
+              ? `JD keywords ${d.lint.keywordCoverage.pct}% (${d.lint.keywordCoverage.hit.length}/${d.lint.keywordCoverage.hit.length + d.lint.keywordCoverage.miss.length})`
+              : null,
+          ].filter(Boolean);
+          out.note(parts.join(" · "));
+          if (d.lint.keywordCoverage?.miss.length) {
+            out.hint(`missing JD keywords: ${d.lint.keywordCoverage.miss.slice(0, 8).join(", ")} (only add if true)`);
+          }
+          for (const issue of d.lint.issues) {
+            if (issue.level === "error") out.warn(`${issue.message}${issue.snippet ? ` ("${issue.snippet}")` : ""}`);
+            else out.hint(`lint warn: ${issue.message}${issue.snippet ? ` — "${issue.snippet}"` : ""}`);
+          }
+        }
         if (kind === "resume" && d.variants) {
           out.hint(`ATS keyword coverage ${Math.round(d.variants.atsKeywordCoverage * 100)}%${d.variants.missingKeywords.length ? ` · not in your material: ${d.variants.missingKeywords.slice(0, 6).join(", ")} (only add them if they're true)` : ""}`);
         }

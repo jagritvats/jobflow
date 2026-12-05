@@ -1,12 +1,16 @@
 "use client";
 
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import type { ResumeLintResult } from "@jobflow/core";
 import type { ResumeVariants } from "@jobflow/llm";
+import type { ResumeSummaryDTO } from "@jobflow/service";
 import { printableLetterHtml, printableResumeHtml } from "@/lib/markdownDoc";
 
 /** Mirror of lib/tailor.ts GenerationDTO (kept local so this client file pulls no server code). */
 export interface Draft {
   postingId: string | null;
+  baseResumeId?: string | null;
+  baseResumeSlug?: string | null;
   kind: string;
   prompt: string;
   variants: ResumeVariants | null;
@@ -17,6 +21,7 @@ export interface Draft {
   edited: boolean;
   stale: boolean;
   warnings: string[];
+  lint?: ResumeLintResult | null;
   cached: boolean;
   createdAt: string;
 }
@@ -64,15 +69,46 @@ const ANSWER_SECTIONS: { kind: string; title: string; blurb: string }[] = [
 ];
 const lsKey = (postingId: string, kind: string) => `jobflow:gen:${postingId}:${kind}`;
 
-export function TailorView({ posting, inputs, initialDrafts }: { posting: TailorPosting; inputs: TailorInputs; initialDrafts: Draft[] }) {
+export function TailorView({
+  posting,
+  inputs,
+  initialDrafts,
+  resumes = [],
+  initialBaseResume = null,
+  recommendedResumeSlug = null,
+}: {
+  posting: TailorPosting;
+  inputs: TailorInputs;
+  initialDrafts: Draft[];
+  resumes?: ResumeSummaryDTO[];
+  initialBaseResume?: string | null;
+  recommendedResumeSlug?: string | null;
+}) {
   const [drafts, setDrafts] = useState<Record<string, Draft | undefined>>(() => {
     const m: Record<string, Draft | undefined> = {};
     for (const d of initialDrafts) m[d.kind] ??= d; // newest first
     return m;
   });
+  const [baseResume, setBaseResume] = useState<string | null>(initialBaseResume);
+  const selectedBase = useMemo(
+    () => (baseResume ? resumes.find((r) => r.slug === baseResume || r.id === baseResume) ?? null : null),
+    [resumes, baseResume],
+  );
+  const effectiveInputs = useMemo<TailorInputs>(
+    () =>
+      selectedBase
+        ? {
+            ...inputs,
+            hasLatex: selectedBase.hasLatex,
+            skills: selectedBase.skills.length || inputs.skills,
+            resumeChars: selectedBase.words > 0 ? Math.max(inputs.resumeChars, selectedBase.words * 6) : inputs.resumeChars,
+          }
+        : inputs,
+    [inputs, selectedBase],
+  );
   const [texts, setTexts] = useState<Record<string, string>>({}); // unsaved edits, by kind
   const [variant, setVariant] = useState<VariantKey>("yc_startup");
-  const [fmt, setFmt] = useState<Fmt>(inputs.hasLatex ? "latex" : "markdown");
+  const [fmt, setFmt] = useState<Fmt>(effectiveInputs.hasLatex ? "latex" : "markdown");
   const [note, setNote] = useState(() => initialDrafts.find((d) => d.kind === "cover_letter")?.note ?? "");
   const [msgs, setMsgs] = useState<Record<string, Msg>>({});
   const [latexLog, setLatexLog] = useState<string | null>(null);
@@ -148,7 +184,13 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
     const res = await fetch("/api/generate", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ postingId: posting.id, kind, force, ...(kind === "cover_letter" ? { note } : {}) }),
+      body: JSON.stringify({
+        postingId: posting.id,
+        kind,
+        force,
+        ...(baseResume ? { baseResume } : {}),
+        ...(kind === "cover_letter" ? { note } : {}),
+      }),
       signal,
     });
     if (!res.ok) {
@@ -314,11 +356,34 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
           {posting.level ? <> · {posting.level}</> : null}
         </div>
         <div className="tailor-actions">
+          {resumes.length > 0 && (
+            <label className="tailor-base-picker">
+              <span className="hint">base résumé</span>
+              <select
+                className="select select--sm"
+                aria-label="Base résumé"
+                value={baseResume ?? ""}
+                onChange={(e) => {
+                  const next = e.target.value || null;
+                  setBaseResume(next);
+                  const url = next ? `/tailor/${posting.id}?base=${encodeURIComponent(next)}` : `/tailor/${posting.id}`;
+                  window.history.replaceState(null, "", url);
+                }}
+              >
+                {resumes.map((r) => (
+                  <option key={r.id} value={r.slug}>
+                    {r.slug} — {r.name}
+                    {r.slug === recommendedResumeSlug ? " (recommended)" : r.isDefault ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <span className="llm-pill">llm: {posting.llm}</span>
         </div>
       </div>
 
-      <InputsStrip inputs={inputs} />
+      <InputsStrip inputs={effectiveInputs} baseResume={selectedBase} />
 
       {/* ── tailored résumé: Markdown · LaTeX · Bullets ── */}
       <section className="card-block tailor-block">
@@ -340,6 +405,7 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
           <Pane
             genKey="resume_md"
             draft={drafts["resume_md"]}
+            selectedBaseSlug={baseResume}
             empty={!markdown}
             onGen={() => generate("resume_md", !!drafts["resume_md"])}
             busy={busy}
@@ -388,6 +454,7 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
           <Pane
             genKey="resume_latex"
             draft={drafts["resume_latex"]}
+            selectedBaseSlug={baseResume}
             empty={!latex}
             onGen={() => generate("resume_latex", !!drafts["resume_latex"])}
             busy={busy}
@@ -395,7 +462,7 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
             cancel={cancel}
             msg={msgs["resume_latex"]}
             hint={
-              inputs.hasLatex
+              effectiveInputs.hasLatex
                 ? "Rewrites the content of your LaTeX template; its preamble (styling, packages, macros) is kept byte-for-byte."
                 : "No LaTeX template imported, so this uses the built-in one. Import your .tex under Profile → Résumé to keep your own styling."
             }
@@ -461,6 +528,7 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
           <Pane
             genKey="resume"
             draft={drafts["resume"]}
+            selectedBaseSlug={baseResume}
             empty={!drafts["resume"]?.variants}
             onGen={() => generate("resume", !!drafts["resume"])}
             busy={busy}
@@ -604,7 +672,7 @@ export function TailorView({ posting, inputs, initialDrafts }: { posting: Tailor
 }
 
 /** What tailoring will ground on, with the gaps that make a draft worse called out. */
-function InputsStrip({ inputs }: { inputs: TailorInputs }) {
+function InputsStrip({ inputs, baseResume }: { inputs: TailorInputs; baseResume?: ResumeSummaryDTO | null }) {
   const warnings: ReactNode[] = [];
   if (inputs.offline)
     warnings.push(
@@ -632,7 +700,9 @@ function InputsStrip({ inputs }: { inputs: TailorInputs }) {
     <div className="inputs-strip">
       <div className="in-chips">
         <span className="hint">grounded on</span>
-        {chip(inputs.resumeChars > 0, inputs.resumeChars ? `résumé · ${inputs.resumeChars.toLocaleString()} chars` : "no résumé")}
+        {baseResume
+          ? chip(baseResume.words > 0 || baseResume.hasLatex, `base: ${baseResume.slug} · ${baseResume.words} words`)
+          : chip(inputs.resumeChars > 0, inputs.resumeChars ? `résumé · ${inputs.resumeChars.toLocaleString()} chars` : "no résumé")}
         {chip(inputs.hasLatex, inputs.hasLatex ? "LaTeX template" : "no LaTeX template")}
         {chip(inputs.aboutChars > 0, inputs.aboutChars ? "about you" : "no about")}
         {chip(inputs.skills > 0, `${inputs.skills} skills`)}
@@ -649,10 +719,29 @@ function InputsStrip({ inputs }: { inputs: TailorInputs }) {
   );
 }
 
+function LintPill({ lint }: { lint: ResumeLintResult }) {
+  const isLong = lint.pageFit === "long" || lint.words > 720;
+  const fitText = isLong ? "over 1 page" : lint.pageFit === "short" ? "short (< 1 page)" : "fits 1 page";
+  const kwText = lint.keywordCoverage ? ` · ${lint.keywordCoverage.pct}% JD skills` : "";
+  const tooltipParts: string[] = [];
+  if (lint.issues.length > 0) tooltipParts.push(lint.issues.map((i) => i.message).join("; "));
+  if (lint.keywordCoverage?.miss.length) {
+    tooltipParts.push(`Missing JD skills: ${lint.keywordCoverage.miss.slice(0, 8).join(", ")}`);
+  }
+  const tone = isLong ? "warn" : lint.longBullets > 0 ? "warn" : lint.pageFit === "ok" ? "good" : "neutral";
+  return (
+    <span className={`badge badge--${tone} tailor-lint-pill`} title={tooltipParts.join(" · ") || undefined}>
+      {lint.words} words · {fitText}
+      {kwText}
+    </span>
+  );
+}
+
 /** A generate/regenerate pane with progress, cancel, draft status, and a message line. */
 function Pane({
   genKey,
   draft,
+  selectedBaseSlug,
   empty,
   onGen,
   busy,
@@ -665,6 +754,7 @@ function Pane({
 }: {
   genKey: string;
   draft?: Draft;
+  selectedBaseSlug?: string | null;
   empty: boolean;
   onGen: () => void;
   busy: Busy;
@@ -676,13 +766,17 @@ function Pane({
   children?: ReactNode;
 }) {
   const mine = busy?.key === genKey;
+  const baseMismatch =
+    !mine && !!selectedBaseSlug && !!draft?.baseResumeSlug && draft.baseResumeSlug.toLowerCase() !== selectedBaseSlug.toLowerCase();
   return (
     <div className="pane">
       <div className="pane-head">
         {hint && <span className="hint">{hint}</span>}
         <div className="pane-btns">
+          {draft?.lint && !mine && <LintPill lint={draft.lint} />}
           {draft && !mine && (
             <span className="gen-meta" style={{ marginRight: 8 }} suppressHydrationWarning>
+              {draft.baseResumeSlug ? `from ${draft.baseResumeSlug} · ` : ""}
               {draft.source === "builtin" ? "from your résumé (template)" : `written by ${draft.model}`} · {timeAgo(draft.createdAt)}
             </span>
           )}
@@ -700,6 +794,11 @@ function Pane({
           )}
         </div>
       </div>
+      {baseMismatch && (
+        <div className="tailor-warn">
+          This draft was built from <strong>{draft?.baseResumeSlug}</strong> — regenerate to build from <strong>{selectedBaseSlug}</strong>.
+        </div>
+      )}
       {draft?.source === "builtin" && !mine && (
         <div className="tailor-warn">
           Not tailored — no generation model is set, so this is {draft.kind === "resume" ? "your own bullets, ranked by overlap with this JD" : "your own résumé, reformatted"}.

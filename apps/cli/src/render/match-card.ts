@@ -10,7 +10,8 @@ export function renderMatchCard(m: Match & { posting: Posting }, idx: number): s
 
   const lines: string[] = [];
   lines.push(bold(`${pad(idx)}. ${p.title} · ${p.companyName} · ${loc}`));
-  lines.push(`    Match ${scoreBadge(m.score)}  ·  ${fresh}  ·  ${p.source}`);
+  lines.push(`    Match ${scoreBadge(m.score)}${m.resumeSlug ? `  ·  best: ${m.resumeSlug}` : ""}  ·  ${fresh}  ·  ${p.source}`);
+  if (m.resumeAdvice?.summary) lines.push(`    Resume: ${m.resumeAdvice.summary}`);
   if (p.jdSkills.length) {
     lines.push(`    Stack:  ${p.jdSkills.slice(0, 8).join(", ")}`);
   }

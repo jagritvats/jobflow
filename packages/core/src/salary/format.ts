@@ -151,6 +151,16 @@ export const ROUGH_SPREAD = 2.2;
 export interface PayView {
   /** the formatted line (formatPay) */
   label: string;
+  /** ISO-4217 uppercase currency of the stated or estimated band ("USD", "INR", "EUR", …) */
+  currency: string;
+  /** annual floor in `currency` (stated salary.min, or estimate.min p25) */
+  min: number | null;
+  /** annual ceiling in `currency` (stated salary.max, or estimate.max p75) */
+  max: number | null;
+  /** annual midpoint in `currency` (estimate.median, or null for stated) */
+  median: number | null;
+  /** period the posting stated ("year" | "month" | "week" | "day" | "hour"); "year" for estimates */
+  period: SalaryPeriod;
   /** what the posting states (false) or our model's estimate (true) */
   estimate: boolean;
   /** a low-confidence estimate collapsed to one rough figure */
@@ -178,7 +188,13 @@ export function describePay(p: PostingPay, opts: Pick<FormatPayOptions, "currenc
   if (s.source !== "none" && (s.min != null || s.max != null)) {
     const f = formatPay(s, opts)!;
     return {
-      label: f.text, estimate: false, rough: false, confidence: s.confidence, confidenceScore: null, source: s.source,
+      label: f.text,
+      currency: s.currency.toUpperCase(),
+      min: s.min,
+      max: s.max,
+      median: null,
+      period: s.period ?? "year",
+      estimate: false, rough: false, confidence: s.confidence, confidenceScore: null, source: s.source,
       basis: null, note: f.note, warning: currencyMismatch(p), rateDate: f.rateDate,
     };
   }
@@ -187,7 +203,13 @@ export function describePay(p: PostingPay, opts: Pick<FormatPayOptions, "currenc
   const rough = e.confidenceScore < ROUGH_ESTIMATE_BELOW || (e.min > 0 && e.max / e.min > ROUGH_SPREAD);
   const f = formatPay({ min: e.min, max: e.max, median: e.median, currency: e.currency }, { ...opts, estimate: true, rough })!;
   return {
-    label: f.text, estimate: true, rough, confidence: e.confidence, confidenceScore: e.confidenceScore,
+    label: f.text,
+    currency: e.currency.toUpperCase(),
+    min: e.min,
+    max: e.max,
+    median: e.median,
+    period: "year",
+    estimate: true, rough, confidence: e.confidence, confidenceScore: e.confidenceScore,
     source: e.sources.map((x) => x.source).join(" + "), basis: e.basis, note: null, warning: null, rateDate: f.rateDate,
   };
 }

@@ -56,7 +56,13 @@ export function renderCard(out: Out, c: CardLike, idx: number, opts: { scored: b
   if (c.redFlags.length) lines.push(`${indent}${out.yellow("watch")} ${c.redFlags.join(" · ")}`);
   // the same role posted for other countries, folded under this card: each is `jobflow show <id>`
   if (c.alsoPosted) lines.push(indent + out.dim(`${c.alsoPosted} — ${(c.siblings ?? []).slice(0, 4).map((s) => `${s.place} ${s.id.slice(0, 8)}`).join(", ")}`));
-  const tags = [(c.presets ?? []).length ? out.cyan((c.presets ?? []).map((p) => `#${p}`).join(" ")) : null, c.applied ? out.green("applied") : null, c.bookmarked ? "bookmarked" : null, c.inFeed === false ? out.dim("not in your feed yet") : null].filter(Boolean);
+  const tags = [
+    c.bestResume ? out.cyan(`best: ${c.bestResume.slug}`) : null,
+    (c.presets ?? []).length ? out.cyan((c.presets ?? []).map((p) => `#${p}`).join(" ")) : null,
+    c.applied ? out.green("applied") : null,
+    c.bookmarked ? "bookmarked" : null,
+    c.inFeed === false ? out.dim("not in your feed yet") : null,
+  ].filter(Boolean);
   if (tags.length) lines.push(indent + tags.join(" · "));
   if (c.applyUrl) lines.push(indent + out.dim(c.applyUrl));
   if (opts.moreAtCompany) lines.push(indent + out.dim(`+${opts.moreAtCompany} more at ${c.company} further down`));
@@ -72,7 +78,7 @@ export function cardRows(out: Out, cards: CardLike[], scored: boolean): string[]
     locationLabel(c),
     compLabel(c) ?? "",
     ago(c.ageDays),
-    [c.agency ? "agency" : null, ...(c.presets ?? []).map((p) => `#${p}`)].filter(Boolean).join(" "),
+    [c.bestResume ? `best:${c.bestResume.slug}` : null, c.agency ? "agency" : null, ...(c.presets ?? []).map((p) => `#${p}`)].filter(Boolean).join(" "),
   ]);
 }
 

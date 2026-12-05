@@ -12,6 +12,7 @@ import type {
   Company,
   ConnectedContext,
   Evidence,
+  KnowledgeDoc,
   ParsedLocation,
   Generation,
   GenerationKind,
@@ -22,6 +23,7 @@ import type {
   Match,
   Posting,
   Profile,
+  Resume,
   SalaryBand,
   SalaryEstimate,
   SyncRunRecord,
@@ -52,6 +54,8 @@ export class InMemoryRepository implements Repository {
   private profiles = new Map<string, Profile>();
   private configs = new Map<string, TenantConfig>();
   private evidence = new Map<string, Evidence[]>();
+  private knowledge = new Map<string, KnowledgeDoc[]>();
+  private resumes = new Map<string, Resume[]>();
   private matches = new Map<string, Match[]>();
   private applications = new Map<string, Application[]>();
   private jobs: Job[] = [];
@@ -248,6 +252,11 @@ export class InMemoryRepository implements Repository {
   async listActivePostings(): Promise<Posting[]> {
     return [...this.postings.values()].filter((p) => p.isActive && p.status === "active");
   }
+  async countActivePostings(): Promise<number> {
+    let n = 0;
+    for (const p of this.postings.values()) if (p.isActive && p.status === "active") n++;
+    return n;
+  }
   async listPostingsByCompany(companyId: string): Promise<Posting[]> {
     return [...this.postings.values()].filter(
       (p) => p.companyId === companyId && p.isActive && p.status === "active",
@@ -440,6 +449,54 @@ export class InMemoryRepository implements Repository {
     const list = this.evidence.get(tenantId);
     if (list) this.evidence.set(tenantId, list.filter((e) => e.id !== id));
   }
+  async listKnowledge(tenantId: string): Promise<KnowledgeDoc[]> {
+    return [...(this.knowledge.get(tenantId) ?? [])];
+  }
+  async saveKnowledge(d: KnowledgeDoc): Promise<KnowledgeDoc> {
+    // a known id under another tenant is a no-op, like the SQL upsert's WHERE
+    for (const [t, list] of this.knowledge) if (t !== d.tenantId && list.some((x) => x.id === d.id)) return d;
+    const list = this.knowledge.get(d.tenantId) ?? [];
+    const idx = list.findIndex((x) => x.id === d.id);
+    if (idx >= 0) list[idx] = d;
+    else list.push(d);
+    this.knowledge.set(d.tenantId, list);
+    return d;
+  }
+  async deleteKnowledge(tenantId: string, id: string): Promise<void> {
+    const list = this.knowledge.get(tenantId);
+    if (list) this.knowledge.set(tenantId, list.filter((d) => d.id !== id));
+  }
+  async listResumes(tenantId: string): Promise<Resume[]> {
+    return [...(this.resumes.get(tenantId) ?? [])].sort(
+      (a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0) || +new Date(a.createdAt as string | Date) - +new Date(b.createdAt as string | Date),
+    );
+  }
+  async getResume(tenantId: string, id: string): Promise<Resume | null> {
+    return (this.resumes.get(tenantId) ?? []).find((r) => r.id === id) ?? null;
+  }
+  async getResumeBySlug(tenantId: string, slug: string): Promise<Resume | null> {
+    const want = slug.toLowerCase();
+    return (this.resumes.get(tenantId) ?? []).find((r) => r.slug.toLowerCase() === want) ?? null;
+  }
+  async saveResume(r: Resume): Promise<Resume> {
+    for (const [t, list] of this.resumes) if (t !== r.tenantId && list.some((x) => x.id === r.id)) return r;
+    const list = this.resumes.get(r.tenantId) ?? [];
+    if (r.isDefault) for (const x of list) x.isDefault = false;
+    const idx = list.findIndex((x) => x.id === r.id || x.slug.toLowerCase() === r.slug.toLowerCase());
+    if (idx >= 0) list[idx] = { ...r, id: list[idx]!.id };
+    else list.push({ ...r });
+    this.resumes.set(r.tenantId, list);
+    return idx >= 0 ? list[idx]! : r;
+  }
+  async deleteResume(tenantId: string, id: string): Promise<void> {
+    const list = this.resumes.get(tenantId);
+    if (list) this.resumes.set(tenantId, list.filter((r) => r.id !== id));
+  }
+  async setDefaultResume(tenantId: string, id: string): Promise<void> {
+    const list = this.resumes.get(tenantId);
+    if (!list || !list.some((r) => r.id === id)) return;
+    for (const r of list) r.isDefault = r.id === id;
+  }
 
   async saveMatches(matches: Match[]): Promise<void> {
     for (const m of matches) {
@@ -466,6 +523,26 @@ export class InMemoryRepository implements Repository {
       })
       .filter((x): x is Match & { posting: Posting } => x !== null)
       .slice(0, limit);
+  }
+  async countFreshMatches(
+    tenantId: string,
+    since: Date,
+    minScore: number,
+    strongScore: number,
+  ): Promise<{ newMatches: number; strongMatches: number }> {
+    const cutoff = since.getTime();
+    const { archived } = await this.getPostingUserState(tenantId);
+    let newMatches = 0;
+    let strongMatches = 0;
+    for (const m of this.matches.get(tenantId) ?? []) {
+      if (!m.rulePass || m.score < minScore || archived.has(m.postingId)) continue;
+      const p = this.postings.get(m.postingId);
+      if (!p || !p.isActive || p.status !== "active" || p.canonicalId) continue;
+      if (new Date(p.firstSeen as string | Date).getTime() < cutoff) continue;
+      newMatches++;
+      if (m.score >= strongScore) strongMatches++;
+    }
+    return { newMatches, strongMatches };
   }
   async listMatchesForPostings(tenantId: string, postingIds: string[]): Promise<Match[]> {
     const ids = new Set(postingIds);

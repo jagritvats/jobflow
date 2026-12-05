@@ -13,8 +13,8 @@ import {
   type PollStats,
   type RecheckStats,
 } from "@jobflow/pipeline";
-import type { Match, Posting, SearchQueryInput, ViewHiddenReason } from "@jobflow/core";
-import { alsoPostedText, applyView, companyDisplayName, describeLocation, describePay, diversifyByCompany, diversifyKey, foldSiblings, payDisplayOptions, postingAgeDays, scoreSourceTrust, siblingPlace, workableFor, type FormatPayOptions, type ProfilePrefs } from "@jobflow/core";
+import type { CompanyType, Match, PayView, Posting, Resume, ResumeAdvice, ResumeCategory, SearchQueryInput, ViewHiddenReason } from "@jobflow/core";
+import { DEFAULT_FEED_SIZE, activeFx, alsoPostedText, applyView, classifyCompanyType, companyDisplayName, describeLocation, describePay, diversifyByCompany, diversifyKey, foldSiblings, payCurrencyOf, payDisplayOptions, postingAgeDays, resolveDisplayCurrency, scoreSourceTrust, siblingPlace, workableFor, type FormatPayOptions, type ProfilePrefs } from "@jobflow/core";
 import { ensureTenant } from "./tenant.js";
 import { corpusEmbedder } from "./embedder.js";
 import { demoMode, demoSync } from "./demo-corpus.js";
@@ -61,6 +61,10 @@ export interface FeedCard {
   agency: boolean;
   /** the employer is an IT-services / outsourcing firm (company tagged "services"). */
   services: boolean;
+  /** deterministic startup vs corporate tag ("startup" | "corporate" | null when unknown). */
+  companyType: CompanyType | null;
+  /** short reason shown in tooltips for `companyType`. */
+  companyTypeReason: string | null;
   /** source trust 0..1 (§11): source prior × listing signals — real, open, answered. */
   trust: number;
   level: string | null;
@@ -72,24 +76,11 @@ export interface FeedCard {
    * `describePay` in the reader's "show pay in" currency and period: "₹30L–45L / yr (≈ $32k–48k)".
    * `estimate` is never blurred; a low-confidence one is a single "rough est. ~…" figure.
    */
-  comp: {
-    label: string;
-    confidence: string;
-    source: string;
-    estimate: boolean;
-    /** 0..1, estimates only */
-    confidenceScore: number | null;
-    /** estimates only: "14 similar posted ranges in India (5 same level) · levels.fyi …" */
-    basis: string | null;
-    /** a low-confidence estimate shown as one rough figure */
-    rough?: boolean;
-    /** "annualised from hourly" */
-    note?: string | null;
-    /** the stated currency disagrees with the role's location (also in redFlags) */
-    warning?: string | null;
-    /** FX rate date when the label converts a figure */
-    rateDate?: string | null;
-  } | null;
+  comp: PayView | null;
+  /** currency the posting is priced in (stated → estimated → implied by location), or null */
+  payCurrency: string | null;
+  /** how `payCurrency` was determined */
+  payCurrencySource: "stated" | "estimated" | "location" | null;
   rating: { overall: number; reviews: number } | null;
   redFlags: string[];
   applyUrl: string | null;
@@ -111,10 +102,29 @@ export interface FeedCard {
   siblings: Array<{ id: string; place: string; score: number }>;
   /** "Also posted for UK and Germany" — "" when the role has no siblings */
   alsoPosted: string;
+  /** winning base résumé + per-résumé scores + honest apply/tailor/gap advice (null in single-résumé mode) */
+  bestResume: {
+    id: string;
+    slug: string;
+    name: string;
+    score: number;
+    scores: Record<string, number>;
+    advice: ResumeAdvice | null;
+  } | null;
+}
+
+export interface FeedResumeOption {
+  id: string;
+  slug: string;
+  name: string;
+  category: ResumeCategory;
+  isDefault: boolean;
 }
 
 export interface FeedData {
   cards: FeedCard[];
+  /** tenant's base résumés (empty in single-résumé mode) — drives the "best résumé" rail filter */
+  resumes: FeedResumeOption[];
   stats: {
     companies: number;
     postings: number;
@@ -136,6 +146,14 @@ export interface FeedData {
     hiddenTotal?: number;
     /** cards folded under a sibling's card ("also posted for …"), counted, never hidden silently */
     siblingsFolded?: number;
+  };
+  pay: {
+    displayCurrency: string | null;
+    floorCurrency: string;
+    period: "year" | "month";
+    fx: { asOf: string; perUsd: Readonly<Record<string, number>> };
+    /** candidate's years of experience (null before onboarding) — for salary lookup links */
+    userYoe?: number | null;
   };
 }
 
@@ -256,8 +274,8 @@ export async function rankTenant(repo: Repository, tenantId: string): Promise<bo
  */
 export async function getFeed(repo: Repository, tenantId: string, opts: FeedOptions = {}): Promise<FeedData> {
   await ensureTenant(repo, tenantId);
-  const limit = opts.limit ?? 80;
   const profile = await repo.getProfile(tenantId);
+  const limit = opts.limit ?? profile?.prefs.feedSize ?? DEFAULT_FEED_SIZE;
   const onboarded = isOnboarded(profile);
   const spread = opts.diversify !== false;
   const group = opts.groupSiblings !== false;
@@ -273,8 +291,8 @@ export async function getFeed(repo: Repository, tenantId: string, opts: FeedOpti
   const fetchLimit = group ? Math.min(limit * 3, Math.max(limit, 600)) : limit;
   let matches = await repo.listMatches(tenantId, fetchLimit);
   if (matches.length === 0 && opts.bootstrap !== false) {
-    const corpus = await repo.listActivePostings();
-    if (corpus.length === 0) void startCorpusSync(repo, async () => void (await rankTenant(repo, tenantId)), undefined, { trigger: "first_run" });
+    const activeCount = await repo.countActivePostings();
+    if (activeCount === 0) void startCorpusSync(repo, async () => void (await rankTenant(repo, tenantId)), undefined, { trigger: "first_run" });
     else {
       await rankTenant(repo, tenantId);
       matches = await repo.listMatches(tenantId, fetchLimit);
@@ -361,7 +379,9 @@ async function shapeBrowse(repo: Repository, tenantId: string, postings: Posting
   const cards = postings.map((p) => withSiblings(buildCard(p, null, ctx), p, sibs));
   return {
     cards,
+    resumes: resumeOptions(ctx.resumes),
     stats: { ...data.stats, ranked: 0, mode: "browse", needsOnboarding: true, siblingsFolded: cards.reduce((n, c) => n + c.siblings.length, 0) },
+    pay: ctx.payMeta,
   };
 }
 
@@ -375,43 +395,83 @@ interface CardCtx {
   archived: Set<string>;
   /** companies tagged "services" (IT-services / outsourcing employers). */
   servicesCompanyIds: Set<string>;
+  /** company tags keyed by company id (used for startup vs corporate tagging). */
+  companyTagsById: Map<string, string[]>;
   /** the onboarded profile's region prefs — for `workable` (null before onboarding) */
   prefs: ProfilePrefs | null;
   /** how this reader wants pay shown ("show pay in" currency + per year/month) */
   pay: Pick<FormatPayOptions, "currency" | "period">;
+  /** serializable pay metadata (display/floor currency, period, active FX table) for client filters */
+  payMeta: FeedData["pay"];
+  /** tenant's base résumés for best-résumé card badges & rail filter */
+  resumes: Resume[];
+  resumeById: Map<string, Resume>;
 }
 
 /** Everything `buildCard` needs beyond the posting, loaded once per request. */
 async function cardCtx(repo: Repository, tenantId: string, companies?: Awaited<ReturnType<Repository["listCompanies"]>>): Promise<CardCtx> {
-  const [appliedKeys, userState, profile, cos] = await Promise.all([
+  const [appliedKeys, userState, profile, cos, resumes] = await Promise.all([
     repo.appliedDedupKeys(tenantId),
     repo.getPostingUserState(tenantId),
     repo.getProfile(tenantId),
     companies ?? repo.listCompanies(),
+    repo.listResumes(tenantId),
     // the store's cached FX table (refreshed by syncs), so "≈" figures use the newest rate
     loadFxRates(repo).catch(() => null),
   ]);
+  const fx = activeFx();
   return {
     yoe: isOnboarded(profile) ? (profile ?? blankProfile(tenantId)).yoe : null,
     appliedKeys,
     bookmarked: userState.bookmarked,
     archived: userState.archived,
     servicesCompanyIds: new Set(cos.filter((c) => c.tags.includes("services")).map((c) => c.id)),
+    companyTagsById: new Map(cos.map((c) => [c.id, c.tags])),
     prefs: isOnboarded(profile) && profile ? profile.prefs : null,
     pay: payDisplayOptions(profile?.prefs),
+    payMeta: {
+      displayCurrency: profile?.prefs ? resolveDisplayCurrency(profile.prefs) : null,
+      floorCurrency: (profile?.prefs.currency || "USD").toUpperCase(),
+      period: profile?.prefs.display?.period ?? "year",
+      fx: { asOf: fx.asOf, perUsd: { ...fx.perUsd } },
+      userYoe: isOnboarded(profile) && profile ? profile.yoe : null,
+    },
+    resumes,
+    resumeById: new Map(resumes.map((r) => [r.id, r])),
   };
 }
 
 /** Build one card from a posting + its (optional) match. Single source of card shape. */
 function buildCard(
   p: Posting,
-  m: Pick<Match, "score" | "levelNote" | "stackNote" | "redFlags"> | null,
+  m: Pick<Match, "score" | "levelNote" | "stackNote" | "redFlags" | "resumeId" | "resumeSlug" | "resumeScores" | "resumeAdvice"> | null,
   ctx: CardCtx,
 ): FeedCard {
   const ageDays = Math.floor(postingAgeDays(p)); // source publish date, else first seen
   const where = describeLocation(p.location);
   const trust = scoreSourceTrust(p);
   const comp = compLabel(p, ctx);
+  const payCur = payCurrencyOf(p);
+  const coType = classifyCompanyType({
+    companyName: p.companyName,
+    companyTags: ctx.companyTagsById.get(p.companyId),
+    source: p.source,
+    atsType: p.atsType,
+    title: p.title,
+    jdText: p.jdText,
+  });
+  const winResume = m?.resumeId ? ctx.resumeById.get(m.resumeId) : undefined;
+  const bestResume =
+    m?.resumeId && (winResume || m.resumeSlug)
+      ? {
+          id: m.resumeId,
+          slug: winResume?.slug ?? m.resumeSlug ?? "",
+          name: winResume?.name ?? m.resumeAdvice?.resumeName ?? m.resumeSlug ?? "",
+          score: m.score,
+          scores: m.resumeScores ?? {},
+          advice: m.resumeAdvice ?? null,
+        }
+      : null;
   return {
     id: p.id,
     companyId: p.companyId,
@@ -438,12 +498,16 @@ function buildCard(
     workable: ctx.prefs ? workableFor(p.location, ctx.prefs) : null,
     agency: trust.agency,
     services: ctx.servicesCompanyIds.has(p.companyId),
+    companyType: coType.type,
+    companyTypeReason: coType.reason,
     trust: Math.round(trust.score * 100) / 100,
     level: p.levelBand,
     levelNote: m?.levelNote ?? null,
     stackNote: m?.stackNote ?? null,
     skills: p.jdSkills.slice(0, 10),
     comp,
+    payCurrency: payCur.currency,
+    payCurrencySource: payCur.source,
     rating: ratingOf(p),
     redFlags: comp?.warning ? [...(m?.redFlags ?? []), comp.warning] : (m?.redFlags ?? []),
     applyUrl: p.applyUrl,
@@ -455,21 +519,26 @@ function buildCard(
     presets: presetsForPosting(p),
     siblings: [],
     alsoPosted: "",
+    bestResume,
   };
 }
 
+function resumeOptions(resumes: Resume[]): FeedResumeOption[] {
+  return resumes.map((r) => ({ id: r.id, slug: r.slug, name: r.name, category: r.category, isDefault: r.isDefault }));
+}
+
 async function shape(repo: Repository, tenantId: string, matches: Awaited<ReturnType<Repository["listMatches"]>>, sibs?: SiblingsById): Promise<FeedData> {
-  const companies = await repo.listCompanies();
+  const [companies, activeCount] = await Promise.all([repo.listCompanies(), repo.countActivePostings()]);
   const ctx = await cardCtx(repo, tenantId, companies);
   const cards: FeedCard[] = matches.map((m) => withSiblings(buildCard(m.posting, m, ctx), m.posting, sibs));
-  const allActive = await repo.listActivePostings();
   const polled = companies.map((c) => (c.lastPolled ? new Date(c.lastPolled as string | Date).getTime() : 0));
   const lastPolled = Math.max(0, ...polled);
   return {
     cards,
+    resumes: resumeOptions(ctx.resumes),
     stats: {
       companies: companies.length,
-      postings: allActive.length,
+      postings: activeCount,
       ranked: cards.length,
       excluded: 0,
       // what the store actually is, not a guess from env vars (the web defaults to PGlite)
@@ -481,6 +550,7 @@ async function shape(repo: Repository, tenantId: string, matches: Awaited<Return
       needsOnboarding: false,
       syncing: corpusSyncing(),
     },
+    pay: ctx.payMeta,
   };
 }
 
@@ -516,7 +586,8 @@ export async function recheckFeed(repo: Repository, tenantId: string, postingIds
 export async function purgeOldFeed(repo: Repository, tenantId: string, opts: PurgeOptions): Promise<FeedData & { purged: number }> {
   await ensureTenant(repo, tenantId);
   const purged = await repo.purgeOldPostings(opts);
-  const matches = await repo.listMatches(tenantId, 80);
+  const profile = await repo.getProfile(tenantId);
+  const matches = await repo.listMatches(tenantId, profile?.prefs.feedSize ?? DEFAULT_FEED_SIZE);
   return { ...(await shape(repo, tenantId, matches)), purged };
 }
 

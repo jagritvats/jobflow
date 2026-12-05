@@ -39,9 +39,21 @@ describe("card text (plain language, no internals)", () => {
   });
 
   it("never blurs an estimate into stated pay", () => {
-    const est = payText({ comp: { label: "est. $150k–190k / yr", confidence: "low", source: "levels", estimate: true, confidenceScore: 0.45, basis: "12 similar" } });
+    const est = payText({
+      comp: {
+        label: "est. $150k–190k / yr", currency: "USD", min: 150_000, max: 190_000, median: 170_000, period: "year",
+        confidence: "low", source: "levels", estimate: true, rough: false, confidenceScore: 0.45, basis: "12 similar",
+        note: null, warning: null, rateDate: null,
+      },
+    });
     expect(est?.text).toBe("est. $150k–190k / yr (45% confident)");
-    const stated = payText({ comp: { label: "$150k–190k / yr", confidence: "high", source: "jd", estimate: false, confidenceScore: null, basis: null } });
+    const stated = payText({
+      comp: {
+        label: "$150k–190k / yr", currency: "USD", min: 150_000, max: 190_000, median: null, period: "year",
+        confidence: "high", source: "jd", estimate: false, rough: false, confidenceScore: null, basis: null,
+        note: null, warning: null, rateDate: null,
+      },
+    });
     expect(stated?.text).toBe("$150k–190k / yr");
     expect(payText({ comp: null })).toBeNull();
   });

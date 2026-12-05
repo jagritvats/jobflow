@@ -19,13 +19,16 @@ import {
   generateTailored,
   getFeed,
   getJob,
+  listResumes,
   listSearches,
   listTailored,
   rankTenant,
+  resolveResumeVariant,
   runSearchNow,
   saveSearch,
   searchJobs,
   setupProgress,
+  summarizeResume,
   tenantProvider,
   toCards,
   trackApplication,
@@ -164,6 +167,22 @@ const ApplicationOut = z.object({
   applyUrl: z.string().nullable(),
 });
 
+const RecommendedResumeOut = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  action: z.enum(["use_as_is", "tailor", "gap"]),
+  summary: z.string(),
+});
+
+const ResumeLintOut = z.object({
+  words: z.number(),
+  pageFit: z.enum(["short", "ok", "long"]),
+  longBullets: z.number(),
+  issues: z.array(z.object({ level: z.enum(["warn", "error"]), message: z.string(), snippet: z.string().optional() })),
+  keywordCoverage: z.object({ pct: z.number(), hit: z.array(z.string()), miss: z.array(z.string()) }).nullable(),
+});
+
 const JobDetailOut = {
   job: JobSummaryOut,
   inCorpus: z.boolean().describe("false = a search_jobs result not saved yet; acting on it (track/prepare/draft) saves it"),
@@ -195,7 +214,14 @@ const JobDetailOut = {
       missing: z.array(z.object({ gap: z.string(), fix: z.string() })),
       willFill: z.array(z.string()),
       leftForYou: z.array(z.string()),
-      resume: z.object({ source: z.string(), fileName: z.string().nullable(), exists: z.boolean() }),
+      resume: z.object({
+        source: z.string(),
+        fileName: z.string().nullable(),
+        exists: z.boolean(),
+        resumeSlug: z.string().nullable().optional(),
+        resumeName: z.string().nullable().optional(),
+      }),
+      recommendedResume: RecommendedResumeOut.nullable(),
       coverLetter: z.boolean(),
       savedAnswers: z.number(),
     })
@@ -276,6 +302,7 @@ export async function jobDetail(
       willFill: d.apply.willFill,
       leftForYou: d.apply.leftForYou,
       resume: d.apply.resume,
+      recommendedResume: d.apply.recommendedResume,
       coverLetter: d.apply.coverLetter,
       savedAnswers: d.apply.answers,
     },
@@ -300,7 +327,11 @@ function appOut(
   };
 }
 
-function profileOut(p: Awaited<ReturnType<typeof loadProfile>>, evidence: Array<{ project: string; headline: string; detail: string; metric: string | null; tags: string[] }>) {
+function profileOut(
+  p: Awaited<ReturnType<typeof loadProfile>>,
+  evidence: Array<{ project: string; headline: string; detail: string; metric: string | null; tags: string[] }>,
+  resumes: Awaited<ReturnType<typeof listResumes>> = [],
+) {
   const c = p.prefs.contact;
   return {
     onboarded: isOnboarded(p),
@@ -319,6 +350,20 @@ function profileOut(p: Awaited<ReturnType<typeof loadProfile>>, evidence: Array<
     locations: p.prefs.locationWeights,
     resumeFile: p.resumeFile?.filename ?? (c.resumePath || null),
     resumeText: (p.masterResume ?? "").slice(0, 12_000),
+    resumes: resumes.map((r) => {
+      const s = summarizeResume(r);
+      return {
+        slug: s.slug,
+        name: s.name,
+        category: s.category,
+        isDefault: s.isDefault,
+        targetArchetypes: s.targetArchetypes,
+        skillsCount: s.skills.length,
+        words: s.words,
+        pageFit: s.pageFit,
+        hasLatex: s.hasLatex,
+      };
+    }),
     about: p.aboutText ?? "",
     evidence: evidence.map((e) => ({ project: e.project, headline: e.headline, detail: e.detail, metric: e.metric, tags: e.tags })),
   };
@@ -588,11 +633,28 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
           const d = await jobDetail(repo, ctx, transient, args.id, args.maxDescriptionChars);
           const j = d.job;
           const fit = d.fit as { whyFit: string | null; gap: string | null } | null;
-          const apply = d.apply as { ready: boolean; missing: Array<{ gap: string; fix: string }> } | null;
+          const apply = d.apply as {
+            ready: boolean;
+            missing: Array<{ gap: string; fix: string }>;
+            recommendedResume: { slug: string; name: string; action: string; summary: string } | null;
+          } | null;
           const tracker = d.tracker as { status: string; nextAction: string | null } | null;
           const reqs = d.requirements as { must: string[]; nice: string[] };
+          const bestOthers = j.bestResume
+            ? Object.entries(j.bestResume.scores)
+                .filter(([slug]) => slug !== j.bestResume!.slug)
+                .sort((a, b) => b[1] - a[1])
+                .map(([slug, sc]) => `${slug} ${sc}`)
+            : [];
           const lines = [
             jobLines(j),
+            j.bestResume
+              ? `Best résumé: ${j.bestResume.slug} · ${j.bestResume.score}${bestOthers.length ? ` (${bestOthers.join(", ")})` : ""}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`
+              : apply?.recommendedResume
+                ? `Recommended résumé: ${apply.recommendedResume.slug} (${apply.recommendedResume.action}) — ${apply.recommendedResume.summary}`
+                : null,
+            j.bestResume?.addableSkills?.length ? `Can pull in from your other material: ${j.bestResume.addableSkills.join(", ")}` : null,
+            j.bestResume?.missingSkills?.length ? `Missing from your material: ${j.bestResume.missingSkills.join(", ")}` : null,
             reqs.must.length ? `Must-haves: ${reqs.must.join(", ")}` : null,
             fit?.whyFit ? `Why: ${fit.whyFit}` : null,
             fit?.gap ? `Gap: ${fit.gap}` : null,
@@ -780,7 +842,14 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
         applyUrl: z.string().nullable(),
         ready: z.boolean(),
         missing: z.array(z.object({ gap: z.string(), fix: z.string() })),
-        resume: z.object({ path: z.string().nullable(), source: z.string(), exists: z.boolean() }),
+        resume: z.object({
+          path: z.string().nullable(),
+          source: z.string(),
+          exists: z.boolean(),
+          resumeSlug: z.string().nullable().optional(),
+          resumeName: z.string().nullable().optional(),
+        }),
+        recommendedResume: RecommendedResumeOut.nullable(),
         coverLetter: z.boolean(),
         fields: z.array(z.object({ field: z.string(), value: z.string(), isFile: z.boolean() })).describe("what the form-filler would type, where"),
         questions: z.array(z.object({ question: z.string(), answer: z.string() })),
@@ -806,6 +875,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             ready: missing.length === 0,
             missing,
             resume: ap.resume,
+            recommendedResume: ap.recommendedResume,
             coverLetter: ap.coverLetter,
             fields: (ap.plan?.fields ?? []).map((f) => ({ field: f.field, value: f.value, isFile: f.isFile })),
             questions: ap.plan?.questionFields ?? [],
@@ -815,10 +885,19 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             tracker: ap.application?.status ?? null,
             keptFromSearch: kept,
           };
+          const resumeSourceLabel =
+            ap.resume.source === "tailored"
+              ? "tailored for this role"
+              : ap.resume.source === "resume" && ap.resume.resumeSlug
+                ? `base résumé "${ap.resume.resumeSlug}"`
+                : "base résumé";
           const lines = [
             `Apply plan (dry run) · ${posting.title} · ${posting.companyName}`,
             `Form: ${ap.applyUrl ?? "no apply link"}`,
-            `Résumé: ${ap.resume.path ? `${ap.resume.path} (${ap.resume.source === "tailored" ? "tailored for this role" : "base résumé"})${ap.resume.exists ? "" : " — FILE NOT FOUND"}` : "none to attach"}`,
+            `Résumé: ${ap.resume.path ? `${ap.resume.path} (${resumeSourceLabel})${ap.resume.exists ? "" : " — FILE NOT FOUND"}` : "none to attach"}`,
+            ...(ap.recommendedResume
+              ? [`Recommended résumé: ${ap.recommendedResume.slug} (${ap.recommendedResume.action}) — ${ap.recommendedResume.summary}`]
+              : []),
             `Cover letter: ${ap.coverLetter ? "saved for this role" : "none (draft_document kind=cover_letter)"}`,
             "",
             ap.dryRun,
@@ -846,6 +925,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
       inputSchema: {
         id: z.string().describe("posting id or unique prefix"),
         kind: z.enum(DRAFT_KINDS),
+        base_resume: z.string().optional().describe("optional base résumé slug or id to tailor from (defaults to the job's winning résumé, else default résumé)"),
         question: z.string().max(1000).optional().describe("the application question (kind=answer)"),
         note: z.string().max(2000).optional().describe("cover letter: the user's own 'why this company' note to build on"),
         force: z.boolean().default(false).describe("regenerate even if a current draft is cached"),
@@ -854,6 +934,8 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
       outputSchema: {
         posting: z.object({ id: z.string(), title: z.string(), company: z.string() }),
         kind: z.string(),
+        baseResumeId: z.string().nullable(),
+        baseResumeSlug: z.string().nullable(),
         source: z.enum(["llm", "builtin"]).describe("builtin = a deterministic template from the user's own résumé, not tailored by a model"),
         model: z.string(),
         text: z.string().describe("the document / answer (empty for kind=resume — see variants)"),
@@ -866,6 +948,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             missingKeywords: z.array(z.string()).describe("JD keywords NOT in the user's material — only add them if they are true"),
           })
           .nullable(),
+        lint: ResumeLintOut.nullable(),
         warnings: z.array(z.string()),
         cached: z.boolean(),
         stale: z.boolean(),
@@ -886,7 +969,18 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             throw new ToolError(`Writing a ${DRAFT_LABEL[kind]} needs a generation model — the offline echo provider can't write prose (and JobFlow never passes an echo off as a draft).`, SET_MODEL_HINT);
           }
           const { posting, kept } = await keepResolved(repo, tenantId, transient, args.id);
-          const d = await generateTailored(repo, tenantId, { postingId: posting.id, kind, question: args.question, note: args.note, force: args.force });
+          if (args.base_resume?.trim()) {
+            const found = await resolveResumeVariant(repo, tenantId, args.base_resume);
+            if (!found) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "Check available résumés in the jobflow://profile resource.");
+          }
+          const d = await generateTailored(repo, tenantId, {
+            postingId: posting.id,
+            kind,
+            baseResume: args.base_resume,
+            question: args.question,
+            note: args.note,
+            force: args.force,
+          });
           let attachedAs: string | null = null;
           if (args.attach && !DOC_KINDS.includes(kind) && d.source === "llm" && d.text.trim()) {
             const key = kind === "cover_letter" ? COVER_LETTER_ANSWER_KEY : kind === "answer" ? args.question!.trim() : KIND_QUESTION[kind as keyof typeof KIND_QUESTION];
@@ -908,8 +1002,18 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
               ].join("\n")
             : d.text;
           const label = d.source === "builtin" ? "builtin — a deterministic template from the user's own résumé, not tailored by a model" : `drafted by ${d.model}`;
+          const lintLine = d.lint
+            ? [
+                `Lint: ${d.lint.words} words (${d.lint.pageFit})`,
+                d.lint.longBullets ? `${d.lint.longBullets} long bullet(s)` : null,
+                d.lint.keywordCoverage ? `JD keywords ${d.lint.keywordCoverage.pct}%` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : null;
           const text = [
-            `${DRAFT_LABEL[kind]} · ${posting.title} · ${posting.companyName} · ${label}${d.cached ? " · cached" : ""}`,
+            `${DRAFT_LABEL[kind]} · ${posting.title} · ${posting.companyName}${d.baseResumeSlug ? ` · base: ${d.baseResumeSlug}` : ""} · ${label}${d.cached ? " · cached" : ""}`,
+            lintLine,
             ...d.warnings.map((w) => `warning: ${w}`),
             "",
             body,
@@ -922,10 +1026,13 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
           return ok(text, {
             posting: { id: posting.id, title: posting.title, company: posting.companyName },
             kind,
+            baseResumeId: d.baseResumeId,
+            baseResumeSlug: d.baseResumeSlug,
             source: d.source,
             model: d.model,
             text: d.text,
             variants,
+            lint: d.lint,
             warnings: d.warnings,
             cached: d.cached,
             stale: d.stale,
@@ -1051,8 +1158,12 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
     },
     async (uri) =>
       ctx.withRepo(async (repo) => {
-        const [profile, evidence] = await Promise.all([loadProfile(repo, tenantId), repo.listEvidence(tenantId)]);
-        return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(profileOut(profile, evidence), null, 2) }] };
+        const [profile, evidence, resumes] = await Promise.all([
+          loadProfile(repo, tenantId),
+          repo.listEvidence(tenantId),
+          listResumes(repo, tenantId),
+        ]);
+        return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(profileOut(profile, evidence, resumes), null, 2) }] };
       }),
   );
 

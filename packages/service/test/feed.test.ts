@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryRepository } from "@jobflow/db";
-import { normCompany, normalizePosting, type Match, type RawPosting } from "@jobflow/core";
+import { DEFAULT_FEED_SIZE, ProfilePrefs, normCompany, normalizePosting, type Match, type RawPosting } from "@jobflow/core";
 import { toNewPosting } from "@jobflow/pipeline";
 import { getFeed, loadSampleProfile, rankTenant, ensureTenant } from "../src/index.js";
 
@@ -101,5 +101,25 @@ describe("feed company spread (an order, never a score — invariant #4)", () =>
     expect(byScore.cards.map((c) => c.score)).toEqual([...scores.values()].sort((a, b) => b - a));
     expect(byScore.cards.slice(0, 12).every((c) => c.company === "Example Corp")).toBe(true);
     expect(new Set(byScore.cards.map((c) => c.id))).toEqual(new Set(spread.cards.map((c) => c.id)));
+  });
+  it("feedSize caps the page (a view cap: every posting stays scored); an explicit limit wins", async () => {
+    const repo = new InMemoryRepository();
+    const t = await repo.createTenant({ name: "t" });
+    const stacks = ["Java", "Kafka", "Postgres", "Go", "Rust", "Python", "Kotlin", "Scala", "Redis", "gRPC", "Kubernetes", "Terraform"];
+    for (const [i, s] of stacks.entries()) await seedPosting(repo, `Backend Engineer ${i} (${s})`, `${s}, distributed systems. Remote worldwide.`);
+    await loadSampleProfile(repo, t.id);
+    const profile = (await repo.getProfile(t.id))!;
+    await repo.saveProfile({ ...profile, prefs: { ...profile.prefs, feedSize: 10 } });
+    await rankTenant(repo, t.id);
+
+    expect(await repo.listMatches(t.id)).toHaveLength(stacks.length);
+    expect((await getFeed(repo, t.id, { bootstrap: false })).cards).toHaveLength(10);
+    expect((await getFeed(repo, t.id, { bootstrap: false, limit: 5 })).cards).toHaveLength(5);
+  });
+
+  it("profiles saved before feedSize existed (or holding a bad value) read the default", () => {
+    expect(ProfilePrefs.parse({}).feedSize).toBe(DEFAULT_FEED_SIZE);
+    expect(ProfilePrefs.parse({ feedSize: 3 }).feedSize).toBe(DEFAULT_FEED_SIZE);
+    expect(ProfilePrefs.parse({ feedSize: 150 }).feedSize).toBe(150);
   });
 });

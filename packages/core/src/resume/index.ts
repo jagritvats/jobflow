@@ -19,3 +19,11 @@ export { parseCsvRecords } from "./csv.js";
 export { parseResume, buildDraft, evidenceOriginFor, archetypesOf, type ParseResumeOptions } from "./parse.js";
 export { jsonResumeToDraft, linkedinToDraft } from "./importers.js";
 export { groundDraft, tokenCoverage, type GroundOptions, type GroundResult } from "./ground.js";
+export {
+  parseWorkspaceSeed,
+  renderWorkspaceLatex,
+  renderWorkspaceText,
+  type ParsedWorkspaceResume,
+  type WorkspaceConfig,
+  type WorkspaceResume,
+} from "./workspace.js";

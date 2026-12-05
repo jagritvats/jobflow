@@ -12,6 +12,7 @@ import type {
   CompanyCompBenchmark,
   ConnectedContext,
   Evidence,
+  KnowledgeDoc,
   ParsedLocation,
   ExperienceRange,
   LevelBand,
@@ -27,6 +28,7 @@ import type {
   Match,
   Posting,
   Profile,
+  Resume,
   SalaryBand,
   SalaryEstimate,
   SyncRunRecord,
@@ -60,6 +62,8 @@ export interface Repository {
   upsertPosting(p: NewPosting): Promise<Posting>;
   getPosting(id: string): Promise<Posting | null>;
   listActivePostings(): Promise<Posting[]>;
+  /** fast count of active postings (no row/embedding deserialization). */
+  countActivePostings(): Promise<number>;
   listPostingsByCompany(companyId: string): Promise<Posting[]>;
   /**
    * Point a duplicate at its cluster's canonical posting, or clear the pointer with null
@@ -117,6 +121,20 @@ export interface Repository {
   /** upsert by id (create or edit a Bank entry from the settings editor). */
   saveEvidence(e: Evidence): Promise<Evidence>;
   deleteEvidence(tenantId: string, id: string): Promise<void>;
+  /** the tenant's knowledge base (long-form notes + wording rules), oldest first */
+  listKnowledge(tenantId: string): Promise<KnowledgeDoc[]>;
+  /** upsert by id, never across tenants */
+  saveKnowledge(d: KnowledgeDoc): Promise<KnowledgeDoc>;
+  deleteKnowledge(tenantId: string, id: string): Promise<void>;
+  /** base résumés per tenant (default first, then created_at) */
+  listResumes(tenantId: string): Promise<Resume[]>;
+  getResume(tenantId: string, id: string): Promise<Resume | null>;
+  getResumeBySlug(tenantId: string, slug: string): Promise<Resume | null>;
+  /** upsert by id (or (tenant, slug)), never across tenants */
+  saveResume(r: Resume): Promise<Resume>;
+  deleteResume(tenantId: string, id: string): Promise<void>;
+  /** mark one résumé as default (clears isDefault on others of this tenant). */
+  setDefaultResume(tenantId: string, id: string): Promise<void>;
 
   // ── per-user posting overlay: archive + bookmark (tenant-scoped, §5/§6.1) ──
   /** archive/unarchive a posting for this tenant — retained but hidden from the feed. */
@@ -131,6 +149,13 @@ export interface Repository {
   // ── matches (tenant-scoped) ──
   saveMatches(matches: Match[]): Promise<void>;
   listMatches(tenantId: string, limit?: number): Promise<Array<Match & { posting: Posting }>>;
+  /** fast count of newly-seen matches since `since` meeting `minScore` / `strongScore`. */
+  countFreshMatches(
+    tenantId: string,
+    since: Date,
+    minScore: number,
+    strongScore: number,
+  ): Promise<{ newMatches: number; strongMatches: number }>;
   /** matches for a specific posting set (enriches archived/bookmark views with score). */
   listMatchesForPostings(tenantId: string, postingIds: string[]): Promise<Match[]>;
 

@@ -6,6 +6,50 @@ All notable changes to JobFlow are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Knowledge base**: keep long-form notes about yourself (the full story behind each job,
+  projects, research, an answer bank, positioning) and your wording rules. `jobflow kb import`
+  takes Markdown files or folders (front matter: `title`, `tags`, `kind: rules`,
+  `enabled: false`); re-importing a file updates it in place. Every draft (résumé LaTeX /
+  Markdown / bullets, cover letter, answers, and the MCP `tailor_application` prompt) gets the
+  chunks relevant to its job plus your wording rules, sent whole. `jobflow kb preview <job>`
+  shows what a job's draft will get. `jobflow kb on|off|rules|rm` manages documents.
+- **Tailoring can bring work in**: a tailored résumé may add a bullet or project from your
+  knowledge base or Evidence Bank where it fits the role better, dropping weaker lines so the
+  page doesn't grow. Only what your material states, numbers as written. Drafts made before
+  this read as stale (prompt version 3).
+- **Feed size**: Settings → Feed, or `jobflow config set feed.size 300`, sets how many
+  top-ranked roles the Jobs page lists (10–500, default 80). Every posting is still scored.
+- **Several résumés**: keep a résumé per angle (backend, startup, AI, infra…). Every job is
+  scored against each one and ranked by the best; the card says which résumé fits best and
+  whether to send it as it is, tailor it (the job wants things your other material shows), or
+  treat it as a gap. Web Profile → Résumés, `jobflow resumes list|show|import --as|default|rm`,
+  `jobflow resumes import-workspace` for a Resume Workspace export, `feed --resume/--advice`,
+  `tailor --base`, and `bestResume` / `recommendedResume` in the MCP tools.
+- **Résumé lint**: tailored drafts report one-page fit, over-long bullets and JD keyword
+  coverage (web Tailor, `jobflow tailor`, MCP).
+- **Feed filters**: minimum pay, pay currency, stated pay only, hide unpriced roles, by résumé,
+  by advice, startup vs corporate; kept in the URL. The feed renders 40 cards at a time.
+- **Salary lookups**: each card and job links to Google, Levels.fyi and AmbitionBox/Glassdoor
+  searches for the role at your experience.
+- **Startup or corporate** badge on cards and jobs.
+- **Apply directly**: Apply opens the posting, and "mark applied" (key `a`) tracks it.
+- **VC and startup boards**: Consider, Getro and YC (Work at a Startup) portfolios, wired into
+  the india, us and global-remote presets; ATS links found on them are added as company boards.
+- **Stated pay from the source**: about 20 adapters read structured salary fields
+  (Greenhouse pay transparency, Lever, Ashby, Rippling, Zoho, JSON-LD, RSS `<salary>`…).
+
+### Changed
+- **Salary estimates**: employer pay tiers, confidence calibrated per scope, a euro-zone EU
+  market, remote pricing, and Levels.fyi role pages; benchmarks refresh daily. The pay parse
+  ignores "$500k ARR"-style figures and no longer scales hourly INR into lakhs
+  (`SALARY_PARSE_VERSION` 2: syncs re-parse once).
+- **Lighter reads**: counts use count queries, and match lists no longer carry embeddings.
+
+### Fixed
+- **Next dev reloads** no longer lose the local database: the lock recognises its own process
+  and the web app keeps one repository per process.
+
 ## [0.2.0] — 2026-11-19
 
 ### Added
