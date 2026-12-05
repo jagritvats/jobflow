@@ -59,7 +59,9 @@ function readLock(path: string): LockInfo | null {
 /**
  * PGlite is single-writer: two processes opening the same data dir corrupt it. Take an
  * exclusive lockfile (`<dir>/.lock`, pid + host); a lock left by a dead pid on this host
- * is stale and taken over. Released on `release()` or process exit.
+ * is stale and taken over. A lock owned by this same live pid is not stale: a reloaded
+ * module (Next dev) must not open the database a second time. Released on `release()`
+ * or process exit.
  */
 export function acquireDataDirLock(dir: string): DataDirLock {
   const abs = resolve(dir);
@@ -81,11 +83,14 @@ export function acquireDataDirLock(dir: string): DataDirLock {
             `If that process is gone, delete ${path}.`,
         );
       }
-      if (other && other.pid !== process.pid && pidAlive(other.pid)) {
+      if (other && pidAlive(other.pid)) {
         throw new Error(
-          `JobFlow data dir ${abs} is in use by another process (pid ${other.pid}, since ${other.startedAt}). ` +
-            `The local database is single-writer — stop that process (e.g. a running \`jobflow\` or web server) ` +
-            `or point this one at another dir with JOBFLOW_DATA_DIR.`,
+          other.pid === process.pid
+            ? `JobFlow data dir ${abs} is already open in this process (pid ${other.pid}, since ${other.startedAt}). ` +
+                `The local database is single-writer — restart this process instead of opening it again.`
+            : `JobFlow data dir ${abs} is in use by another process (pid ${other.pid}, since ${other.startedAt}). ` +
+                `The local database is single-writer — stop that process (e.g. a running \`jobflow\` or web server) ` +
+                `or point this one at another dir with JOBFLOW_DATA_DIR.`,
         );
       }
       rmSync(path, { force: true }); // stale (dead pid / unreadable) → take it over

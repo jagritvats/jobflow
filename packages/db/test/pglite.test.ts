@@ -92,6 +92,11 @@ describe("single-writer data dir lock", () => {
     writeFileSync(join(dir, ".lock"), JSON.stringify({ pid: process.ppid, host: hostname(), startedAt: "then" }));
     expect(() => acquireDataDirLock(dir)).toThrow(/in use by another process \(pid \d+/);
 
+    // this process's own live pid is not stale — taking it over would open the database twice
+    writeFileSync(join(dir, ".lock"), JSON.stringify({ pid: process.pid, host: hostname(), startedAt: "then" }));
+    expect(() => acquireDataDirLock(dir)).toThrow(/already open in this process/);
+    expect(existsSync(join(dir, ".lock"))).toBe(true);
+
     // a pid that has exited → stale → taken over
     const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).stdout.toString();
     writeFileSync(join(dir, ".lock"), JSON.stringify({ pid: Number(dead), host: hostname(), startedAt: "then" }));

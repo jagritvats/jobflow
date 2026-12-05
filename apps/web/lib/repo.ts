@@ -23,14 +23,17 @@ import { DEFAULT_TENANT_ID } from "./tenant-constant";
  * applications survive restarts and `jobflow` and the web app see one database. In-memory
  * is only used when asked for (JOBFLOW_STORE=memory, e.g. demo/screenshots); DATABASE_URL
  * (Docker, hosting) wins over both.
+ *
+ * The promise lives on globalThis, not module state. Next dev re-evaluates this module on
+ * reload; a fresh module-level binding would open PGlite again and abort the WASM database.
  */
-let repoPromise: Promise<Repository> | null = null;
+const globalRepo = globalThis as typeof globalThis & { __jobflowWebRepo?: Promise<Repository> };
 
 export function getRepo(): Promise<Repository> {
-  if (!repoPromise) {
+  if (!globalRepo.__jobflowWebRepo) {
     const explicit = !!process.env.DATABASE_URL || !!process.env.JOBFLOW_STORE?.trim();
     const store = explicit ? undefined : storeKind() === "memory" ? ("pglite" as const) : undefined;
-    repoPromise = createRepository(store ? { store } : {})
+    const pending = createRepository(store ? { store } : {})
       .then(async (repo) => {
         // JOBFLOW_DEMO_DATA=1: an offline, fully fictional corpus (screenshots / UI dev)
         if (process.env.JOBFLOW_DEMO_DATA === "1") await seedDemoCorpus(repo, DEFAULT_TENANT_ID);
@@ -41,7 +44,7 @@ export function getRepo(): Promise<Repository> {
         return repo;
       })
       .catch((e: unknown) => {
-        repoPromise = null; // let the next request retry (e.g. after the CLI releases the lock)
+        if (globalRepo.__jobflowWebRepo === pending) globalRepo.__jobflowWebRepo = undefined;
         const msg = e instanceof Error ? e.message : String(e);
         throw new Error(
           /single-writer|in use by another process|locked by pid/.test(msg)
@@ -51,8 +54,9 @@ export function getRepo(): Promise<Repository> {
             : msg,
         );
       });
+    globalRepo.__jobflowWebRepo = pending;
   }
-  return repoPromise;
+  return globalRepo.__jobflowWebRepo;
 }
 
 /**
