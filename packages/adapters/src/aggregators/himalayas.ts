@@ -1,4 +1,5 @@
 import { LevelBandOrder, type LevelBand, type RawPosting, type SearchQuery } from "@jobflow/core";
+import { formatRangeRaw } from "../salary-raw.js";
 import { adapterNotice, htmlToText, httpJsonPolite, httpStatus, liveFromStatus, type FetchTarget, type LivenessTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { crossCapped, queryCountries, queryTerms } from "../search.js";
 
@@ -143,8 +144,7 @@ function explainFailure(status: number | null, keyed: boolean): void {
 
 function toRaw(j: HimalayasJob): RawPosting {
   const restrictions = j.locationRestrictions ?? [];
-  const salaryRaw =
-    j.minSalary != null && j.currency ? `${j.currency} ${j.minSalary}${j.maxSalary ? ` - ${j.maxSalary}` : ""}` : null;
+  const salaryRaw = j.currency ? formatRangeRaw(j.minSalary, j.maxSalary, j.currency) : null;
   // seniority is structured here — prepend it so the title/level parse sees it
   const level = j.seniority?.[0];
   return {

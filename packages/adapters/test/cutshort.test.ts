@@ -31,4 +31,25 @@ describe("Cutshort: the poster's own 'hiring for a client' flag", () => {
     const raw = cutshortToRaw(job({ locationsText: "Bengaluru (Bangalore), Hyderabad, Pune" }));
     expect(normalizePosting(raw).location).toMatchObject({ country: "India", countries: ["IN"] });
   });
+
+  it("formats salaries without zero-floors, preserves decimal precision, and supports non-INR currencies", () => {
+    // zero min → cap-only "up to", never "₹0-25 LPA"
+    const cap = cutshortToRaw(job({ salaryRange: { currency: "INR", min: 0, max: 2_500_000 } }));
+    expect(cap.salaryRaw).toBe("up to INR 2500000");
+    expect(normalizePosting(cap).salary).toMatchObject({ min: null, max: 2_500_000, currency: "INR", confidence: "high" });
+
+    // exact rupees / decimal precision preserved (15.5 LPA = 1,550,000)
+    const dec = cutshortToRaw(job({ salaryRange: { currency: "INR", min: 1_550_000, max: 2_550_000 } }));
+    expect(dec.salaryRaw).toBe("INR 1550000 - 2550000");
+    expect(normalizePosting(dec).salary).toMatchObject({ min: 1_550_000, max: 2_550_000, currency: "INR" });
+
+    // non-INR currency supported
+    const usd = cutshortToRaw(job({ salaryRange: { currency: "USD", min: 90_000, max: 130_000 } }));
+    expect(usd.salaryRaw).toBe("USD 90000 - 130000");
+    expect(normalizePosting(usd).salary).toMatchObject({ min: 90_000, max: 130_000, currency: "USD" });
+
+    // hidden salary stays null
+    const hidden = cutshortToRaw(job({ salaryRange: { currency: "INR", min: 1_500_000, max: 2_500_000, hideSalary: true } }));
+    expect(hidden.salaryRaw).toBeNull();
+  });
 });

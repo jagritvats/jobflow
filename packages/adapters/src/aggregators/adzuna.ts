@@ -1,5 +1,6 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
 import { hasAdzunaKeys } from "../enrich/adzuna.js";
+import { formatRangeRaw } from "../salary-raw.js";
 import { httpJson, type FetchTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { crossCapped, queryCity, queryCountries, queryTerms } from "../search.js";
 import { highlightedToText } from "./text.js";
@@ -38,13 +39,30 @@ export interface AdzunaSearchResponse {
 }
 
 const PAGE_SIZE = 50;
-/**
- * Adzuna country code → currency its salary figures are in (local currency, annual).
- * Only currencies the core salary parser recognizes — an "SGD …" string would read as USD.
- */
-const CURRENCY: Record<string, string> = { in: "INR", us: "USD", gb: "GBP", de: "EUR" };
+/** Adzuna country code → local currency for all 19 supported Adzuna countries (annual figures). */
+const CURRENCY: Record<string, string> = {
+  us: "USD",
+  gb: "GBP",
+  in: "INR",
+  de: "EUR",
+  fr: "EUR",
+  nl: "EUR",
+  es: "EUR",
+  it: "EUR",
+  at: "EUR",
+  be: "EUR",
+  ca: "CAD",
+  au: "AUD",
+  nz: "NZD",
+  sg: "SGD",
+  ch: "CHF",
+  pl: "PLN",
+  br: "BRL",
+  mx: "MXN",
+  za: "ZAR",
+};
 /** countries the Adzuna search API serves (its `/jobs/{country}/search` path). */
-const ADZUNA_COUNTRIES = new Set(["at", "au", "be", "br", "ca", "ch", "de", "es", "fr", "gb", "in", "it", "mx", "nl", "nz", "pl", "sg", "us", "za"]);
+const ADZUNA_COUNTRIES = new Set(Object.keys(CURRENCY));
 const COUNTRY: Record<string, string> = { in: "India", us: "United States", gb: "United Kingdom", sg: "Singapore", ca: "Canada", de: "Germany" };
 
 export class AdzunaSearchAdapter implements SourceAdapter {
@@ -143,7 +161,5 @@ function adzunaSalary(j: AdzunaJob, currency: string | undefined): string | null
   if (!currency || String(j.salary_is_predicted ?? "1") !== "0") return null;
   const min = j.salary_min && j.salary_min > 0 ? Math.round(j.salary_min) : null;
   const max = j.salary_max && j.salary_max > 0 ? Math.round(j.salary_max) : null;
-  if (min == null && max == null) return null;
-  if (min != null && max != null && max !== min) return `${currency} ${min} - ${max}`;
-  return `${currency} ${min ?? max}`;
+  return formatRangeRaw(min, max, currency);
 }

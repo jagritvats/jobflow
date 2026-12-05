@@ -376,4 +376,15 @@ describe("describePay — what a card shows (feed review 2026-11)", () => {
     expect(formatAmount(4_000_000, "INR")).toBe("₹40L / yr");
     expect(formatAmount(60_000, "EUR", "month")).toBe("€5,000 / mo");
   });
+
+  it("parses structured hourly INR without lakh-scaling and rejects postfix business metrics", () => {
+    const hr = extractSalaryFromText("₹500/hr", { structured: true, country: "IN" });
+    expect(hr).not.toBeNull();
+    expect(hr!.currency).toBe("INR");
+    expect(hr!.period).toBe("hour");
+    expect(hr!.min).toBe(500 * 2080);
+
+    const arr = extractSalaryFromText("Competitive compensation. We just crossed $500k ARR with 20k customers.", { country: "US" });
+    expect(arr).toBeNull();
+  });
 });

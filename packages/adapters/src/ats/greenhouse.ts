@@ -1,11 +1,19 @@
 import { countryCodeFromText, type RawPosting } from "@jobflow/core";
+import { formatRangeRaw } from "../salary-raw.js";
 import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, type SourceAdapter, type LivenessTarget } from "../types.js";
 
 /**
  * Greenhouse board API (Tier 1, free, no auth). Richest free source — full JD +
  * structured fields. Verified live:
- *   GET https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true
+ *   GET https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true&pay_transparency=true
  */
+
+export interface GhPayRange {
+  min_cents?: number | null;
+  max_cents?: number | null;
+  currency_type?: string | null;
+  title?: string | null;
+}
 
 interface GhJob {
   id: number;
@@ -20,6 +28,8 @@ interface GhJob {
   content?: string; // HTML, only with ?content=true
   company_name?: string;
   metadata?: unknown;
+  /** with &pay_transparency=true: employer-configured pay ranges (amounts in minor units / cents) */
+  pay_input_ranges?: GhPayRange[];
 }
 export interface GhOffice {
   id?: number;
@@ -43,7 +53,7 @@ export class GreenhouseAdapter implements SourceAdapter {
   async fetch(target: FetchTarget): Promise<RawPosting[]> {
     const slug = target.slug;
     if (!slug) return [];
-    const url = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs?content=true`;
+    const url = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(slug)}/jobs?content=true&pay_transparency=true`;
     const data = await httpJson<GhResponse>(url);
     if (!data?.jobs) return [];
 
@@ -62,7 +72,7 @@ export class GreenhouseAdapter implements SourceAdapter {
         jdHtml: j.content ?? null,
         locationRaw: greenhouseLocation(j.location?.name, j.offices),
         applyUrl: j.absolute_url ?? null,
-        salaryRaw: null,
+        salaryRaw: greenhouseSalary(j.pay_input_ranges),
         // updated_at is bulk-bumped on board edits (every Stripe req shared one timestamp),
         // which faked recency — only first_published is a publish date (§3).
         postedAt: j.first_published ?? null,
@@ -71,6 +81,17 @@ export class GreenhouseAdapter implements SourceAdapter {
       } satisfies RawPosting;
     });
   }
+}
+
+/** First valid range from Greenhouse's `pay_input_ranges` (amounts are in cents). */
+export function greenhouseSalary(ranges: GhPayRange[] | undefined): string | null {
+  for (const r of ranges ?? []) {
+    const lo = typeof r.min_cents === "number" && r.min_cents > 0 ? r.min_cents / 100 : null;
+    const hi = typeof r.max_cents === "number" && r.max_cents > 0 ? r.max_cents / 100 : null;
+    const formatted = formatRangeRaw(lo, hi, r.currency_type);
+    if (formatted) return formatted;
+  }
+  return null;
 }
 
 /** a location that is only a work mode: "Hybrid", "In-Office", "Distributed; Hybrid"… */

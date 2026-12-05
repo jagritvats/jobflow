@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw, parseNum, periodLabel } from "../salary-raw.js";
 import { DETAIL_CAP, pickForDetail, htmlToText, httpJson, mapPool, type FetchTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -10,11 +11,29 @@ import { DETAIL_CAP, pickForDetail, htmlToText, httpJson, mapPool, type FetchTar
  * The list has no date; `createdOn` from the detail looks like true creation.
  */
 
+export interface RpPayRangeDetail {
+  rangeStart?: number | string | null;
+  rangeEnd?: number | string | null;
+  min?: number | string | null;
+  max?: number | string | null;
+  minValue?: number | string | null;
+  maxValue?: number | string | null;
+  minAmount?: number | string | null;
+  maxAmount?: number | string | null;
+  currency?: string | null;
+  currencyCode?: string | null;
+  frequency?: string | null;
+  interval?: string | null;
+  period?: string | null;
+}
+
 interface RpItem {
   id: string;
   name: string;
   url?: string;
   locations?: Array<{ name?: string; countryCode?: string; workplaceType?: string }>;
+  payRange?: string | RpPayRangeDetail | null;
+  payRangeDetails?: RpPayRangeDetail | RpPayRangeDetail[] | null;
 }
 interface RpList {
   items?: RpItem[];
@@ -24,6 +43,8 @@ interface RpDetail {
   createdOn?: string;
   companyName?: string;
   description?: { company?: string; role?: string };
+  payRange?: string | RpPayRangeDetail | null;
+  payRangeDetails?: RpPayRangeDetail | RpPayRangeDetail[] | null;
 }
 
 export class RipplingAdapter implements SourceAdapter {
@@ -67,11 +88,49 @@ export class RipplingAdapter implements SourceAdapter {
         jdHtml: d?.description?.role ?? null,
         locationRaw: `${mode}${locs.join("; ")}` || null,
         applyUrl: i.url ?? `https://ats.rippling.com/${slug}/jobs/${i.id}`,
-        salaryRaw: null,
+        salaryRaw: ripplingSalary(d, i),
         postedAt: d?.createdOn ?? null,
         fetchedAt: new Date(),
         raw: { id: i.id } as Record<string, unknown>,
       } satisfies RawPosting;
     });
   }
+}
+
+function formatRpRange(r: RpPayRangeDetail | null | undefined): string | null {
+  if (!r || typeof r !== "object") return null;
+  const lo = parseNum(r.rangeStart ?? r.min ?? r.minValue ?? r.minAmount);
+  const hi = parseNum(r.rangeEnd ?? r.max ?? r.maxValue ?? r.maxAmount);
+  const cur = r.currency ?? r.currencyCode ?? null;
+  const per = periodLabel(r.frequency ?? r.interval ?? r.period);
+  return formatRangeRaw(lo, hi, cur, per);
+}
+
+/** Extract structured `payRangeDetails` / `payRange` from Rippling detail (or list) payload. */
+export function ripplingSalary(
+  detail?: { payRange?: string | RpPayRangeDetail | null; payRangeDetails?: RpPayRangeDetail | RpPayRangeDetail[] | null } | null,
+  item?: { payRange?: string | RpPayRangeDetail | null; payRangeDetails?: RpPayRangeDetail | RpPayRangeDetail[] | null } | null,
+): string | null {
+  for (const src of [detail, item]) {
+    if (!src) continue;
+    const det = src.payRangeDetails;
+    if (Array.isArray(det)) {
+      for (const entry of det) {
+        const f = formatRpRange(entry);
+        if (f) return f;
+      }
+    } else if (det) {
+      const f = formatRpRange(det);
+      if (f) return f;
+    }
+    const pr = src.payRange;
+    if (typeof pr === "string") {
+      const s = pr.trim();
+      if (s && /\d/.test(s)) return s;
+    } else if (pr) {
+      const f = formatRpRange(pr);
+      if (f) return f;
+    }
+  }
+  return null;
 }

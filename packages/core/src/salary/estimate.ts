@@ -27,6 +27,23 @@ import {
  * confidence instead of being averaged into false precision.
  */
 
+/** Coarse employer pay tier used to avoid pooling global/product employers with IT services. */
+export type CompanyPayTier = "global" | "product" | "services";
+
+const SERVICES_TAGS = new Set(["services", "consulting", "agency", "staffing", "it_services"]);
+const GLOBAL_TAGS = new Set(["global", "faang", "bigtech", "gcc", "mnc"]);
+const PRODUCT_TAGS = new Set(["target", "product", "fintech", "saas", "ai", "infra", "devtools", "unicorn", "startup"]);
+const LATE_STAGES = new Set(["public", "series_c", "series_d", "series_e", "growth", "ipo"]);
+
+export function companyPayTierOf(tags?: readonly string[] | null, fundingStage?: string | null): CompanyPayTier | null {
+  const lower = (tags ?? []).map((t) => t.toLowerCase());
+  if (lower.some((t) => SERVICES_TAGS.has(t))) return "services";
+  if (lower.some((t) => GLOBAL_TAGS.has(t))) return "global";
+  if (lower.some((t) => PRODUCT_TAGS.has(t))) return "product";
+  if (fundingStage && LATE_STAGES.has(fundingStage.toLowerCase())) return "product";
+  return null;
+}
+
 /** A posted salary range usable as a comparable. */
 export interface CompSample {
   postingId: string;
@@ -39,6 +56,8 @@ export interface CompSample {
   titleNorm: string;
   level: number;
   levelKnown: boolean;
+  /** optional coarse employer tier — stratifies corpus comps when known on both sides */
+  companyTier?: CompanyPayTier | null;
 }
 
 /** What we're pricing. */
@@ -50,6 +69,8 @@ export interface EstimateTarget {
   titleNorm: string;
   level: number;
   levelKnown: boolean;
+  /** optional coarse employer tier */
+  companyTier?: CompanyPayTier | null;
 }
 
 /** An external / company pay figure, already in the target market's currency. */
@@ -100,11 +121,14 @@ const COMPANY_BLEND_WEIGHT = 2;
 const LEVEL_WEIGHT = [1, 0.45, 0.15]; // by ladder distance; 3+ levels apart carries nothing
 const UNKNOWN_LEVEL_WEIGHT = 0.35;
 
-const ENG = new Set<RoleArchetype>(["backend", "platform", "infra_devops", "sre", "fullstack", "frontend", "mobile", "data_ml"]);
+const ENG = new Set<RoleArchetype>([
+  "backend", "platform", "infra_devops", "sre", "fullstack", "frontend", "mobile", "data_ml", "data_analytics",
+]);
 const CORE = new Set<RoleArchetype>(["backend", "platform", "infra_devops", "sre", "fullstack"]);
 
-/** A stated band with both ends becomes a comparable; floors/caps say too little. */
-export function compSampleOf(p: Posting): CompSample | null {
+/** A stated band with both ends becomes a comparable; floors/caps and staffing agencies say too little. */
+export function compSampleOf(p: Posting, companyTier?: CompanyPayTier | null): CompSample | null {
+  if (p.postedByAgency) return null;
   const s = p.salary;
   if (s.source === "none" || s.min == null || s.max == null) return null;
   if (s.confidence !== "high" && s.confidence !== "medium_high") return null;
@@ -124,10 +148,11 @@ export function compSampleOf(p: Posting): CompSample | null {
     titleNorm: p.titleNorm,
     level: lvl.index,
     levelKnown: lvl.known,
+    ...(companyTier !== undefined ? { companyTier } : {}),
   };
 }
 
-export function estimateTargetOf(p: Posting): EstimateTarget | null {
+export function estimateTargetOf(p: Posting, companyTier?: CompanyPayTier | null): EstimateTarget | null {
   const market = salaryMarketOf(p.location, hasStatedSalary(p) ? p.salary.currency : null);
   if (!market) return null;
   const lvl = salaryLevelOf(p.levelBand, p.experience);
@@ -139,6 +164,7 @@ export function estimateTargetOf(p: Posting): EstimateTarget | null {
     titleNorm: p.titleNorm,
     level: lvl.index,
     levelKnown: lvl.known,
+    ...(companyTier !== undefined ? { companyTier } : {}),
   };
 }
 
@@ -194,20 +220,26 @@ export function estimateSalary(
   // ── agreement WITHIN a scope: market sources should agree about the market, company
   //    sources about the company; disagreement widens the band and cuts confidence ──
   const solid = usable.filter((c) => c.confidence >= 0.15);
-  const agree = Math.min(
-    agreement(solid.filter((c) => c.scope === "market").map((c) => c.median)),
-    agreement(solid.filter((c) => c.scope === "company").map((c) => c.median)),
-  );
+  const agreeMarket = agreement(solid.filter((c) => c.scope === "market").map((c) => c.median));
+  const agreeCompany = agreement(solid.filter((c) => c.scope === "company").map((c) => c.median));
+  const agree = Math.min(agreeMarket, agreeCompany);
   loOff = Math.min(-0.08, loOff * (2 - agree));
   hiOff = Math.max(0.08, hiOff * (2 - agree));
 
-  // independent evidence compounds (noisy-OR), then agreement scales it, then the cap
-  const combined = 1 - usable.reduce((p, c) => p * (1 - c.confidence), 1);
+  // independent evidence compounds (noisy-OR) per scope. Market-only calibration
+  // (learned with withoutEmployerEvidence=true) scales ONLY market-scope confidence so
+  // employer-verified ladders/comps aren't penalized for market-wide dispersion.
+  const marketUsable = usable.filter((c) => c.scope === "market");
+  const companyUsable = usable.filter((c) => c.scope === "company");
+  const rawMarket = 1 - marketUsable.reduce((p, c) => p * (1 - c.confidence), 1);
+  const rawCompany = 1 - companyUsable.reduce((p, c) => p * (1 - c.confidence), 1);
+  const rawCombined = 1 - (1 - rawMarket * agreeMarket) * (1 - rawCompany * agreeCompany);
   // "is there enough evidence?" is judged on the evidence itself; calibration then only
-  // restates what that evidence is worth in this market — it relabels, never deletes
-  if (combined * agree < MIN_ESTIMATE_CONFIDENCE) return null;
+  // restates what market evidence is worth in this market — it relabels, never deletes
+  if (rawCombined < MIN_ESTIMATE_CONFIDENCE) return null;
   const calFactor = Math.min(1, calibration?.factor ?? 1);
-  const confidenceScore = round2(Math.min(MAX_ESTIMATE_CONFIDENCE, combined * agree * calFactor));
+  const calCombined = 1 - (1 - rawMarket * agreeMarket * calFactor) * (1 - rawCompany * agreeCompany);
+  const confidenceScore = round2(Math.min(MAX_ESTIMATE_CONFIDENCE, calCombined));
 
   const median = round3(Math.exp(logMed));
   return {
@@ -221,7 +253,7 @@ export function estimateSalary(
     sources: usable.map((c) => ({ source: c.source, median: round3(c.median), weight: round2(c.confidence), detail: c.detail })),
     basis: [
       ...usable.map((c) => c.detail),
-      ...(calFactor < 0.97
+      ...(calFactor < 0.97 && marketUsable.length > 0 && rawCompany < 0.35
         ? [`confidence ×${calFactor} from ${calibration!.n} backtested ${salaryRoleFamily(target.archetype) === "other" ? "non-engineering " : ""}${MARKET_LABEL[target.market]} postings`]
         : []),
     ].join(" · "),
@@ -235,6 +267,13 @@ export function confidenceBucket(score: number): SalaryConfidence {
 }
 
 // ── component: comparable posted ranges ──────────────────────────────────────────
+
+function tierWeight(a: CompanyPayTier | null | undefined, b: CompanyPayTier | null | undefined): number {
+  if (!a || !b || a === b) return 1;
+  if ((a === "global" && b === "product") || (a === "product" && b === "global")) return 0.7;
+  if ((a === "product" && b === "services") || (a === "services" && b === "product")) return 0.35;
+  return 0.2; // global ↔ services
+}
 
 function compsComponent(
   target: EstimateTarget,
@@ -252,7 +291,8 @@ function compsComponent(
     const arch = archetypeSimilarity(target, c);
     if (arch <= 0) continue;
     const d = Math.abs(c.level - target.level);
-    const w = arch * Math.min(LEVEL_WEIGHT[d] ?? 0, c.levelKnown ? 1 : UNKNOWN_LEVEL_WEIGHT);
+    const tier = scope === "market" ? tierWeight(target.companyTier, c.companyTier) : 1;
+    const w = arch * tier * Math.min(LEVEL_WEIGHT[Math.round(d)] ?? 0, c.levelKnown ? 1 : UNKNOWN_LEVEL_WEIGHT);
     if (w < 0.03) continue;
 
     // price the comp at the target's level (a senior range says little about a junior's
@@ -267,7 +307,8 @@ function compsComponent(
   // the employer's own single exact-match range is already real evidence; the market needs more
   if (sw < (scope === "company" ? 0.3 : 0.4)) return null;
 
-  const nEff = (sw * sw) / sw2;
+  // cap Kish's nEff by total effective weight so many tiny-weight comps can't saturate nEff
+  const nEff = Math.min(sw, (sw * sw) / sw2);
   const p25 = weightedQuantile(pts, 0.25);
   const p50 = weightedQuantile(pts, 0.5);
   const p75 = weightedQuantile(pts, 0.75);
@@ -296,7 +337,7 @@ function benchmarkComponent(target: EstimateTarget, b: SalaryBenchmark): Compone
   // a pooled (all-levels) figure sits around mid; a levelled one is walked to the target's level
   const from = b.level ?? MID_LEVEL;
   const d = Math.abs(from - target.level);
-  const levelFit = b.level == null ? 0.75 : ([1, 0.8, 0.55][d] ?? 0.35);
+  const levelFit = b.level == null ? (target.level === MID_LEVEL ? 0.8 : 0.75) : ([1, 0.8, 0.55][Math.round(d)] ?? 0.35);
   const scale = ladderRatio(target.market, from, target.level) * (b.toPosted ?? 1);
   const median = b.median * scale;
   const lo = (b.lo ?? b.median / 1.2) * scale;

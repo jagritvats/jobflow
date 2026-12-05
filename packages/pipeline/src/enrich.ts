@@ -35,44 +35,75 @@ export interface EnrichStats {
 
 export async function enrichTopMatches(
   repo: Repository,
-  opts: { tenantId: string; limit?: number; staleDays?: number } = { tenantId: "" },
+  opts: { tenantId: string; limit?: number; staleDays?: number; extraTopCompanies?: number } = { tenantId: "" },
 ): Promise<EnrichStats> {
   const limit = opts.limit ?? 40;
   const staleDays = opts.staleDays ?? 30;
+  const extraTopCompanies = opts.extraTopCompanies ?? 20;
   let companiesEnriched = 0;
   let companyLaddersFetched = 0;
 
   const matches = await repo.listMatches(opts.tenantId, limit);
-  // the pay markets each top company is hiring in (among its top matches)
+  // Fetch market-wide benchmarks FIRST (few requests, prices the entire corpus) before
+  // per-company ladders so we never hit upstream rate limits before market pages populate.
+  const bench = await refreshSalaryBenchmarks(repo, { postings: matches.map((m) => m.posting) });
+  // the pay markets each top company is hiring in (among its top matches + active postings)
   const marketsByCompany = new Map<string, Set<string>>();
+  const orderedTargets: Array<{ companyId: string; companyName: string }> = [];
+  const added = new Set<string>();
+  const record = (companyId: string, companyName: string, market: string | null) => {
+    if (!added.has(companyId)) {
+      added.add(companyId);
+      orderedTargets.push({ companyId, companyName });
+    }
+    if (market && LEVELS_MARKET_SLUG[market]) {
+      const set = marketsByCompany.get(companyId) ?? new Set<string>();
+      set.add(market);
+      marketsByCompany.set(companyId, set);
+    }
+  };
   for (const m of matches) {
-    const market = salaryMarketOf(m.posting.location);
-    if (!market || !LEVELS_MARKET_SLUG[market]) continue;
-    const set = marketsByCompany.get(m.posting.companyId) ?? new Set<string>();
-    set.add(market);
-    marketsByCompany.set(m.posting.companyId, set);
+    record(m.posting.companyId, m.posting.companyName, salaryMarketOf(m.posting.location));
+  }
+  // Also enrich the highest-volume active employers (e.g. major India/US boards) so their
+  // levels.fyi ladders price the bulk of the feed, not just one tenant's top-N matches.
+  if (extraTopCompanies > 0) {
+    const active = await repo.listActivePostings();
+    const byCompany = new Map<string, { name: string; count: number; markets: Set<string> }>();
+    for (const p of active) {
+      const entry = byCompany.get(p.companyId) ?? { name: p.companyName, count: 0, markets: new Set<string>() };
+      entry.count++;
+      const mk = salaryMarketOf(p.location);
+      if (mk && LEVELS_MARKET_SLUG[mk]) entry.markets.add(mk);
+      byCompany.set(p.companyId, entry);
+    }
+    const topByVol = [...byCompany.entries()]
+      .filter(([, v]) => v.markets.size > 0)
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, extraTopCompanies);
+    for (const [cid, info] of topByVol) {
+      for (const mk of info.markets) record(cid, info.name, mk);
+    }
   }
 
-  const seen = new Set<string>();
-  for (const m of matches) {
-    const posting = m.posting;
-    if (seen.has(posting.companyId)) continue;
-    seen.add(posting.companyId);
-    const company = await repo.getCompany(posting.companyId);
+  for (const target of orderedTargets) {
+    const company = await repo.getCompany(target.companyId);
+    const companyName = company?.name || target.companyName;
 
     // the employer's own ladder in each market it's hiring in here (verified offers)
-    for (const market of marketsByCompany.get(posting.companyId) ?? []) {
+    for (const market of marketsByCompany.get(target.companyId) ?? []) {
       const prior = company?.compBenchmarks?.find((b) => b.source === "levelsfyi" && b.market === market);
       if (prior && daysSince(prior.fetchedAt) < staleDays) continue;
-      const lv = await fetchLevelsCompanyMarket(slugFromName(posting.companyName), market);
-      await repo.saveCompanyEnrichment(posting.companyId, { compBenchmark: levelsCompanyBenchmark(lv, market) });
+      // pass the raw company name so fetchLevelsCompanyMarket tries slugCandidates()
+      const lv = await fetchLevelsCompanyMarket(companyName, market);
+      await repo.saveCompanyEnrichment(target.companyId, { compBenchmark: levelsCompanyBenchmark(lv, market) });
       if (lv) companyLaddersFetched++;
     }
 
     if (company?.enrichedAt && daysSince(company.enrichedAt) < staleDays) continue;
-    const levels = await fetchLevelsComp(slugFromName(posting.companyName));
+    const levels = await fetchLevelsComp(companyName || slugFromName(target.companyName));
     if (levels) {
-      await repo.saveCompanyEnrichment(posting.companyId, {
+      await repo.saveCompanyEnrichment(target.companyId, {
         compMedian: levels.medianAll,
         compCurrency: levels.currency,
         compSource: "levelsfyi",
@@ -81,11 +112,10 @@ export async function enrichTopMatches(
       companiesEnriched++;
     } else if (company && !company.enrichedAt) {
       // mark attempted so we don't refetch a miss every run
-      await repo.saveCompanyEnrichment(posting.companyId, { compSource: "none" });
+      await repo.saveCompanyEnrichment(target.companyId, { compSource: "none" });
     }
   }
 
-  const bench = await refreshSalaryBenchmarks(repo, { postings: matches.map((m) => m.posting) });
   await ensureSalaryCalibration(repo);
   const estimate = await estimatePostingSalaries(repo);
   return {

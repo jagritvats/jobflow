@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { extractLdSalary } from "../salary-raw.js";
 import { COUNTRY_NAMES, DETAIL_CAP, markPartial, decodeEntities, htmlToText, httpJson, httpText, mapPool, pickForDetail, type FetchTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -49,6 +50,7 @@ export interface TbJobPosting {
   jobLocationType?: string;
   jobLocation?: TbPlace | TbPlace[];
   hiringOrganization?: { name?: string };
+  baseSalary?: unknown;
 }
 interface TbPlace {
   address?: { addressLocality?: string; addressRegion?: string; addressCountry?: string | { name?: string } };
@@ -111,7 +113,7 @@ export class TalentBrewAdapter implements SourceAdapter {
         jdHtml: d?.description ?? null,
         locationRaw: `${remote ? "Remote - " : ""}${where}${countryName && !where.includes(countryName) ? `${where ? ", " : ""}${countryName}` : ""}` || null,
         applyUrl: `https://${host}${i.path}`,
-        salaryRaw: null,
+        salaryRaw: extractLdSalary(d as Record<string, unknown> | undefined),
         postedAt: talentBrewDate(d?.datePosted),
         fetchedAt: new Date(),
         raw: { path: i.path, reqId: ldId(d?.identifier) } as Record<string, unknown>,

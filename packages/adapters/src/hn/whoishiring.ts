@@ -86,7 +86,10 @@ export class HnWhoIsHiringAdapter implements SourceAdapter {
         jdHtml: null,
         locationRaw: deriveLocation(firstLine),
         applyUrl,
-        salaryRaw: (text.match(/\$[\d,]+k?(\s*[-–]\s*\$?[\d,]+k?)?|\d+\s*LPA/i) ?? [null])[0],
+        // Leave salaryRaw null: HN posts are freeform prose where naive regexes catch
+        // fundraising ("We raised $500k") as structured pay; core's parseStatedSalary
+        // extracts real salaries from jdText with full context guards.
+        salaryRaw: null,
         postedAt: c.created_at ?? story.created_at,
         fetchedAt: new Date(),
         raw: { hnId: c.id, storyId: story.objectID } as Record<string, unknown>,

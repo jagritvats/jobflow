@@ -54,10 +54,12 @@ function search(tenantId: string, name: string, query: SearchQueryInput, over: P
 const NO_ENV = { env: {} };
 
 describe("discovery presets", () => {
-  it("india preset == today's discovery, unchanged (golden)", () => {
+  it("india preset preserves every legacy feed unchanged and adds VC portfolio boards", () => {
     const india = getPreset("india")!;
-    expect(india.feeds.map(({ id: _id, ...f }) => f)).toEqual(LEGACY_DISCOVERY_FEEDS);
-    expect(DEFAULT_DISCOVERY_FEEDS).toEqual(LEGACY_DISCOVERY_FEEDS); // old export kept
+    const stripped = india.feeds.map(({ id: _id, ...f }) => f);
+    expect(stripped.slice(0, LEGACY_DISCOVERY_FEEDS.length)).toEqual(LEGACY_DISCOVERY_FEEDS);
+    expect(DEFAULT_DISCOVERY_FEEDS.slice(0, LEGACY_DISCOVERY_FEEDS.length)).toEqual(LEGACY_DISCOVERY_FEEDS);
+    expect(stripped.slice(LEGACY_DISCOVERY_FEEDS.length).map((f) => f.source)).toEqual(["consider", "getro", "yc"]);
     expect(india.telegramChannels).toEqual(LEGACY_TELEGRAM_CHANNELS);
     expect(DEFAULT_TELEGRAM_CHANNELS).toEqual(LEGACY_TELEGRAM_CHANNELS);
     expect(india.seedCompanies).toBe(SEED_COMPANIES);
@@ -131,7 +133,8 @@ describe("resolveDiscoveryPlan", () => {
   it("no tenants → today's india discovery", async () => {
     const plan = await resolveDiscoveryPlan(new InMemoryRepository(), NO_ENV);
     expect(plan.presets).toEqual(["india"]);
-    expect(plan.feeds).toEqual(LEGACY_DISCOVERY_FEEDS);
+    expect(plan.feeds).toEqual(DEFAULT_DISCOVERY_FEEDS);
+    expect(plan.feeds.slice(0, LEGACY_DISCOVERY_FEEDS.length)).toEqual(LEGACY_DISCOVERY_FEEDS);
     expect(plan.telegramChannels).toEqual(LEGACY_TELEGRAM_CHANNELS);
     expect(plan.seeds).toEqual(SEED_COMPANIES);
     expect(plan.pollCountries).toEqual(["IN"]);

@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { extractLdSalary } from "../salary-raw.js";
 import { DETAIL_CAP, htmlToText, httpJson, httpStatus, httpText, mapPool, pickForDetail, type FetchTarget, type LivenessTarget, type SourceAdapter } from "../types.js";
 import { jobPostingLd } from "./talentbrew.js";
 
@@ -61,12 +62,15 @@ export class BreezyAdapter implements SourceAdapter {
 
     const needDetail = pickForDetail(list.filter((p) => !target.known?.has(p.id)), (p) => p.name, target.limit ?? DETAIL_CAP);
     const jds = new Map<string, string>();
+    const ldSalaries = new Map<string, string>();
     await mapPool(needDetail, 3, async (p) => {
       const html = await httpText(`https://${slug}.breezy.hr/p/${p.id}`, { headers: { Accept: "text/html" } });
       const ld = html ? jobPostingLd(html) : null;
       if (ld?.description) jds.set(p.id, ld.description);
+      const ldSal = extractLdSalary(ld as Record<string, unknown> | null);
+      if (ldSal) ldSalaries.set(p.id, ldSal);
     });
-    return parseBreezyPositions(list, jds, slug);
+    return parseBreezyPositions(list, jds, slug, ldSalaries);
   }
 }
 
@@ -81,8 +85,13 @@ function breezySlug(s: string | null | undefined): string | null {
   return /^[a-z0-9-]+$/.test(slug) ? slug : null;
 }
 
-/** Breezy positions (+ any JDs fetched) → RawPostings (pure; exported for fixture tests). */
-export function parseBreezyPositions(list: BreezyPosition[], jds: ReadonlyMap<string, string>, slug: string): RawPosting[] {
+/** Breezy positions (+ any JDs / JSON-LD salaries fetched) → RawPostings (pure; exported for fixture tests). */
+export function parseBreezyPositions(
+  list: BreezyPosition[],
+  jds: ReadonlyMap<string, string>,
+  slug: string,
+  ldSalaries?: ReadonlyMap<string, string>,
+): RawPosting[] {
   const seen = new Set<string>();
   const out: RawPosting[] = [];
   for (const p of list) {
@@ -111,7 +120,7 @@ export function parseBreezyPositions(list: BreezyPosition[], jds: ReadonlyMap<st
       jdHtml: html,
       locationRaw: places.length ? `${remote ? "Remote - " : ""}${places.join("; ")}` : remote ? "Remote" : null,
       applyUrl: p.url ?? `https://${slug}.breezy.hr/p/${p.friendly_id ?? p.id}`,
-      salaryRaw: p.salary?.trim() || null,
+      salaryRaw: p.salary?.trim() || ldSalaries?.get(p.id) || null,
       postedAt: Number.isFinite(t) ? new Date(t).toISOString() : null,
       fetchedAt: new Date(),
       raw: { id: p.id, type: p.type?.id, department: p.department } as Record<string, unknown>,

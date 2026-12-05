@@ -1,6 +1,8 @@
-import type { ExperienceRange, ParsedLocation } from "../schema/entities.js";
+import type { ExperienceRange, ParsedLocation, Posting } from "../schema/entities.js";
 import { LevelBandOrder, type LevelBand } from "../schema/enums.js";
-import { EUROPE_CODES, locationCountryCodes } from "../normalize/location.js";
+import { locationCountryCodes } from "../normalize/location.js";
+import { currencyForCountry } from "./fx.js";
+import { hasStated } from "./compare.js";
 
 /**
  * The pay market a posting is priced in (§11.4). Salaries are only comparable inside one
@@ -36,6 +38,17 @@ const UK_CITY = /\b(london|manchester|edinburgh|glasgow|bristol|cambridge|oxford
 const SG_CITY = /\bsingapore\b/i;
 const AU_CITY = /\b(sydney|melbourne|brisbane|perth|adelaide|canberra|australia)\b/i;
 
+/**
+ * Eurozone countries priced in EUR. Non-EUR European countries (CH/CHF, PL/PLN, SE/SEK,
+ * NO/NOK, DK/DKK, CZ/CZK, RO/RON, HU/HUF…) have their own currencies and ~0.5×–2× pay
+ * levels relative to Germany, so pooling them into "EU" (EUR) drops their stated comps and
+ * misprices unstated Zurich/Warsaw roles.
+ */
+const EUR_MARKET_CODES = new Set([
+  "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR",
+  "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK",
+]);
+
 /** the pay market of one country (ISO-2); null for a country with no market of its own. */
 export function salaryMarketOfCountry(code: string): SalaryMarket | null {
   switch (code) {
@@ -47,7 +60,7 @@ export function salaryMarketOfCountry(code: string): SalaryMarket | null {
     case "AU":
       return code;
   }
-  return EUROPE_CODES.has(code) ? "EU" : null;
+  return EUR_MARKET_CODES.has(code) ? "EU" : null;
 }
 
 /**
@@ -82,20 +95,35 @@ export function salaryMarketOf(loc: ParsedLocation, statedCurrency?: string | nu
   return null;
 }
 
-function remoteMarketFor(loc: ParsedLocation, codes: readonly string[]): SalaryMarket {
+function remoteMarketFor(loc: ParsedLocation, codes: readonly string[]): SalaryMarket | null {
   switch (loc.remoteGeo) {
-    case "india_ok":
-      return "IN";
+    case "india_ok": {
+      // "Remote - United States; United Kingdom; India" gets remoteGeo="india_ok" because
+      // India is eligible, but it's a multi-country global remote role (priced in USD),
+      // NOT an India-only INR role. Only price in IN when India is the sole named country
+      // (or no countries are named).
+      const hasOtherCountry = codes.some((c) => c !== "IN");
+      return hasOtherCountry ? "REMOTE" : "IN";
+    }
     case "us_only":
     case "us_eu":
       return "US";
     case "eu_only":
       return codes[0] === "GB" || UK_CITY.test(loc.city ?? "") ? "GB" : "EU";
-    default:
-      // an explicit single-country remote ("Remote - India") is priced in that country
-      if (codes[0] === "IN" || loc.country === "India") return "IN";
-      if (codes[0] === "US" || loc.country === "United States") return "US";
+    case "country_only":
+      // Single-country remote ("Remote - Canada", "Remote - Brazil"): price in that
+      // country's market (or null if unmapped), never fall through to US-remote USD.
+      if (codes[0]) return salaryMarketOfCountry(codes[0]);
+      if (loc.country === "India") return "IN";
+      if (loc.country === "United States") return "US";
+      return null;
+    default: {
+      // an explicit single-country remote ("Remote - India", "Remote - Canada") is priced in that country
+      if (codes.length === 1 && codes[0]) return salaryMarketOfCountry(codes[0]) ?? "REMOTE";
+      if (!codes.length && loc.country === "India") return "IN";
+      if (!codes.length && loc.country === "United States") return "US";
       return "REMOTE";
+    }
   }
 }
 
@@ -103,6 +131,35 @@ function remoteMarketFor(loc: ParsedLocation, codes: readonly string[]): SalaryM
 export function currencyHintFor(loc: ParsedLocation): string | null {
   const m = salaryMarketOf(loc);
   return m ? MARKET_CURRENCY[m] : null;
+}
+
+export interface PostingCurrency {
+  currency: string | null;
+  source: "stated" | "estimated" | "location" | null;
+}
+
+/**
+ * The currency a posting is priced in (and how we know): stated salary first (ignoring
+ * the schema's default "USD" when `salary.source === "none"`), else its estimate's
+ * currency, else the currency implied by its location. Single source of truth for feed
+ * currency filters.
+ */
+export function payCurrencyOf(p: Pick<Posting, "salary" | "salaryEstimate" | "location">): PostingCurrency {
+  if (hasStated(p.salary)) {
+    return { currency: p.salary.currency.toUpperCase(), source: "stated" };
+  }
+  if (p.salaryEstimate?.currency) {
+    return { currency: p.salaryEstimate.currency.toUpperCase(), source: "estimated" };
+  }
+  const codes = locationCountryCodes(p.location);
+  if (p.location.mode === "remote" && p.location.remoteGeo === "country_only" && codes[0]) {
+    const c = currencyForCountry(codes[0]);
+    if (c) return { currency: c, source: "location" };
+  }
+  const hint = currencyHintFor(p.location);
+  if (hint) return { currency: hint, source: "location" };
+  const fallback = codes[0] ? currencyForCountry(codes[0]) : null;
+  return fallback ? { currency: fallback, source: "location" } : { currency: null, source: null };
 }
 
 /** Ordinal the ladders index by: LevelBandOrder (intern 0 … director 6). */
@@ -141,11 +198,15 @@ const LADDER: Readonly<Record<"IN" | "DEFAULT", readonly number[]>> = {
 /** Multiply a `from`-level salary by this to price it at the `to` level in `market`. */
 export function ladderRatio(market: SalaryMarket, from: number, to: number): number {
   const l = market === "IN" ? LADDER.IN : LADDER.DEFAULT;
-  const f = l[clampIndex(from)]!;
-  const t = l[clampIndex(to)]!;
-  return t / f;
+  return ladderAt(l, to) / ladderAt(l, from);
 }
 
-function clampIndex(i: number): number {
-  return Math.max(0, Math.min(6, Math.round(i)));
+/** Log-linear interpolation along the ladder (exact at integer indices 0..6). */
+function ladderAt(l: readonly number[], idx: number): number {
+  const clamped = Math.max(0, Math.min(6, idx));
+  const lo = Math.floor(clamped);
+  const hi = Math.ceil(clamped);
+  if (lo === hi) return l[lo]!;
+  const t = clamped - lo;
+  return Math.exp(Math.log(l[lo]!) * (1 - t) + Math.log(l[hi]!) * t);
 }

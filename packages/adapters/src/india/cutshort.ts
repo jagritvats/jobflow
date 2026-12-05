@@ -1,4 +1,5 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
+import { formatRangeRaw } from "../salary-raw.js";
 import { htmlToText, httpStatus, liveFromStatus, type FetchTarget, type SourceAdapter, type LivenessTarget, type SearchCaps, type SearchTargetContext } from "../types.js";
 import { crossCapped, inIndia, queryTerms, slugifyTerm } from "../search.js";
 
@@ -120,7 +121,9 @@ export function cutshortToRaw(j: CsJob): RawPosting {
   const skills = j.allSkills?.length ? `\nSkills: ${j.allSkills.join(", ")}` : "";
   const s = j.salaryRange;
   const salaryRaw =
-    s && !s.hideSalary && s.max && (s.currency ?? "INR") === "INR" ? `₹${Math.round((s.min ?? 0) / 1e5)}-${Math.round(s.max / 1e5)} LPA` : null;
+    s && !s.hideSalary
+      ? formatRangeRaw(s.min, s.max, (s.currency ?? "INR").trim().toUpperCase() || "INR")
+      : null;
   const remote = j.remoteType && j.remoteType !== "remote_not_okay";
   const where = j.locationsText ?? "";
   return {

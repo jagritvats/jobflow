@@ -1,7 +1,20 @@
-import { describe, it, expect } from "vitest";
-import { parseLevelsCompanyMarketMarkdown, parseLevelsMarketMarkdown } from "../src/enrich/levelsfyi.js";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import {
+  LEVELS_ROLE_SLUG,
+  fetchLevelsComp,
+  fetchLevelsCompanyMarket,
+  fetchLevelsMarket,
+  parseLevelsCompanyMarketMarkdown,
+  parseLevelsMarketMarkdown,
+  slugCandidates,
+  slugFromName,
+} from "../src/enrich/levelsfyi.js";
 import { adzunaQuery, summarizeHistogram } from "../src/enrich/adzuna.js";
 import { parseAmbitionBox } from "../src/tier3/enrich.js";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 // Real summaries from levels.fyi (fetched 2026-09-27), trimmed to the lines we read.
 const INDIA_SENIOR = `# Levels.fyi – Software Engineer Salary in India
@@ -139,5 +152,144 @@ describe("levels.fyi company × market ladder", () => {
 
   it("a 404 page is null", () => {
     expect(parseLevelsCompanyMarketMarkdown("hevo-data", "IN", "<!DOCTYPE html><title>404</title>")).toBeNull();
+  });
+
+  it("never clamps unanchored non-intern rows to intern (0), infers levels by name, and keeps explicit interns at 0", () => {
+    // No YOE sentences and no "Senior is level X" anchor — row 0 must be junior (1), NOT intern (0)!
+    const unanchored = `# Levels.fyi – Acme Software Engineer Salaries in India
+**Currency:** INR (₹)
+### Levels Breakdown
+| Level | Median Total Compensation |
+| --- | --- |
+| E1 | ₹2,000,000 |
+| E2 | ₹3,800,000 |
+| E3 | ₹6,200,000 |`;
+    const u = parseLevelsCompanyMarketMarkdown("acme", "IN", unanchored)!;
+    expect(u.levels.map((l) => [l.name, l.index])).toEqual([["E1", 1], ["E2", 2], ["E3", 3]]);
+
+    // Named levels without YOE sentences: infer from level name; explicit Intern gets 0
+    const named = `# Levels.fyi – Beta Software Engineer Salaries in India
+**Currency:** INR (₹)
+### Levels Breakdown
+| Level | Median Total Compensation |
+| --- | --- |
+| Intern | ₹600,000 |
+| SDE 1 | ₹1,800,000 |
+| SDE 2 | ₹3,500,000 |
+| SDE 3 | ₹6,000,000 |
+| Staff | ₹9,500,000 |
+| Principal | ₹14,000,000 |
+| Director | ₹20,000,000 |`;
+    const n = parseLevelsCompanyMarketMarkdown("beta", "IN", named)!;
+    expect(n.levels.map((l) => [l.name, l.index])).toEqual([
+      ["Intern", 0],
+      ["SDE 1", 1],
+      ["SDE 2", 2],
+      ["SDE 3", 3],
+      ["Staff", 4],
+      ["Principal", 5],
+      ["Director", 6],
+    ]);
+
+    // Many non-intern levels below "Senior": backward pass clamps non-intern rows at >= 1 (never 0)
+    const deep = `# Levels.fyi – DeepCorp Software Engineer Salaries in India
+**Currency:** INR (₹)
+### Levels Breakdown
+| Level | Median Total Compensation |
+| --- | --- |
+| Band 1 | ₹1,200,000 |
+| Band 2 | ₹1,800,000 |
+| Band 3 | ₹2,600,000 |
+| Band 4 | ₹4,500,000 |
+---
+A Senior Software Engineer at DeepCorp is level Band 4.`;
+    const d = parseLevelsCompanyMarketMarkdown("deepcorp", "IN", deep)!;
+    expect(d.levels.map((l) => [l.name, l.index])).toEqual([
+      ["Band 1", 1],
+      ["Band 2", 1],
+      ["Band 3", 2],
+      ["Band 4", 3],
+    ]);
+  });
+
+  it("extracts only the first number when levels.fyi appends a parenthetical Lakh summary", () => {
+    const md = `# Levels.fyi – Software Engineer Salary in India
+- Median Total Compensation: ₹3,055,784 (₹30.6L)
+- 25th / 75th Percentile: ₹1,763,972 / ₹4,937,475
+based on 12,345 salary submissions`;
+    const m = parseLevelsMarketMarkdown("IN", "all", md)!;
+    expect(m.currency).toBe("INR");
+    expect(m.median).toBe(3_055_784);
+    expect(m.p25).toBe(1_763_972);
+    expect(m.p75).toBe(4_937_475);
+    expect(m.sampleCount).toBe(12_345);
+  });
+});
+
+describe("levels.fyi slugCandidates & role tracks", () => {
+  it("strips parentheticals, legal/geo suffixes, and builds parent fallback candidates", () => {
+    expect(slugCandidates("Walmart Global Tech")).toEqual(["walmart-global-tech", "walmart"]);
+    expect(slugCandidates("walmart-global-tech")).toEqual(["walmart-global-tech", "walmart"]);
+    expect(slugCandidates("DoorDash India")).toEqual(["doordash"]);
+    expect(slugFromName("DoorDash India")).toBe("doordash");
+    expect(slugCandidates("Amazon Web Services")).toEqual(["amazon-web-services", "amazon"]);
+    expect(slugCandidates("Razorpay Software Private Limited")).toEqual(["razorpay"]);
+    expect(slugCandidates("Google (India)")).toEqual(["google"]);
+    expect(slugCandidates("Bank of India")).toEqual(["bank-of-india"]);
+  });
+
+  it("fetchLevelsComp / fetchLevelsCompanyMarket fall back to parent slug on 404 (max 2 attempts)", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const u = String(input);
+        urls.push(u);
+        if (u.includes("/walmart-global-tech/")) return new Response("Not Found", { status: 404 });
+        if (u.endsWith("/salaries.md")) {
+          return new Response("**Currency:** USD\nMedian Total Compensation (All Roles): $200,000\n| 1 | Software Engineer | $210,000 |", { status: 200 });
+        }
+        return new Response(AMAZON_IN, { status: 200 });
+      }),
+    );
+
+    const comp = await fetchLevelsComp("Walmart Global Tech");
+    expect(comp?.slug).toBe("walmart");
+    expect(comp?.medianAll).toBe(200_000);
+    expect(urls).toEqual([
+      "https://www.levels.fyi/companies/walmart-global-tech/salaries.md",
+      "https://www.levels.fyi/companies/walmart/salaries.md",
+    ]);
+
+    urls.length = 0;
+    const mkt = await fetchLevelsCompanyMarket("Walmart Global Tech", "IN");
+    expect(mkt?.slug).toBe("walmart");
+    expect(urls).toEqual([
+      "https://www.levels.fyi/companies/walmart-global-tech/salaries/software-engineer/locations/india.md",
+      "https://www.levels.fyi/companies/walmart/salaries/software-engineer/locations/india.md",
+    ]);
+  });
+
+  it("supports role-specific market tracks including data_analytics (data-analyst) and data_ml (data-scientist)", async () => {
+    expect(LEVELS_ROLE_SLUG.data_analytics).toBe("data-analyst");
+    expect(LEVELS_ROLE_SLUG.data_ml).toBe("data-scientist");
+    expect(LEVELS_ROLE_SLUG.backend).toBe("software-engineer");
+
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        urls.push(String(input));
+        return new Response(INDIA_SENIOR, { status: 200 });
+      }),
+    );
+
+    const da = await fetchLevelsMarket("IN", "all", "data-analyst");
+    expect(da?.role).toBe("data-analyst");
+    expect(urls[0]).toBe("https://www.levels.fyi/t/data-analyst/locations/india.md");
+
+    const em = await fetchLevelsMarket("US", "senior", "software-engineering-manager");
+    expect(em?.role).toBe("software-engineering-manager");
+    expect(urls[1]).toBe("https://www.levels.fyi/t/software-engineering-manager/levels/senior/locations/united-states.md");
   });
 });

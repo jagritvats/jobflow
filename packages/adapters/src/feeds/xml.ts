@@ -18,9 +18,10 @@ export interface FeedItem {
   /** dc:creator / author name */
   author: string | null;
   categories: string[];
-  /** job-feed extensions some boards add (<location>, <job:location>, <company>) */
+  /** job-feed extensions some boards add (<location>, <job:location>, <company>, <salary>) */
   location: string | null;
   company: string | null;
+  salary: string | null;
 }
 
 export interface ParsedFeed {
@@ -165,6 +166,7 @@ export function parseFeed(xml: string): ParsedFeed {
         categories: [...b.matchAll(/<category\b([^>]*?)\/?>/gi)].map((m) => attr(m[0], "term") ?? attr(m[0], "label") ?? "").filter(Boolean),
         location: text(b, "location", "job:location"),
         company: text(b, "company", "job:company"),
+        salary: text(b, "salary", "job:salary", "remotive:salary"),
       };
     });
     return { kind: "atom", title: text(head, "title"), items };
@@ -183,6 +185,7 @@ export function parseFeed(xml: string): ParsedFeed {
         categories: allInner(b, "category").map(xmlText).filter(Boolean),
         location: text(b, "location", "job:location", "region"),
         company: text(b, "company", "job:company"),
+        salary: text(b, "salary", "job:salary", "remotive:salary"),
       };
     });
     return { kind: "rss", title: text(head, "title"), items };

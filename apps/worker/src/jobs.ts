@@ -80,11 +80,17 @@ async function maybeSchedulePoll(repo: Repository, everyHours: number, log: (m: 
   const lastFullPoll = recent.find((j) => j.type === "poll" && !j.payload.companyId);
   const ageMs = lastFullPoll ? Date.now() - new Date(lastFullPoll.createdAt as string | Date).getTime() : Infinity;
   if (ageMs < everyHours * 3_600_000) return;
-  for (const type of ["discover", "poll", "rank"] as const) {
+  const lastEnrich = recent.find((j) => j.type === "enrich_t1");
+  const enrichAgeMs = lastEnrich ? Date.now() - new Date(lastEnrich.createdAt as string | Date).getTime() : Infinity;
+  const wantEnrich = enrichAgeMs >= 24 * 3_600_000;
+  const sequence = wantEnrich
+    ? (["discover", "poll", "rank", "enrich_t1"] as const)
+    : (["discover", "poll", "rank"] as const);
+  for (const type of sequence) {
     await repo.enqueueJob({ tenantId: DEFAULT_TENANT, type, runtime: JOB_RUNTIME[type], payload: { scheduled: true } });
   }
   const ago = Number.isFinite(ageMs) ? `${Math.round(ageMs / 3_600_000)}h ago` : "never";
-  log(`⏰ scheduled discover → poll → rank (last full poll: ${ago})`);
+  log(`⏰ scheduled ${sequence.join(" → ")} (last full poll: ${ago})`);
 }
 
 /**

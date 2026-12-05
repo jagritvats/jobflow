@@ -42,6 +42,8 @@ export const SOURCE_TRUST: Partial<Record<SourceKind, number>> = {
   linkedin: 0.6,
   linkedin_guest: 0.6,
   yc: 0.6,
+  consider: 0.65, // curated VC portfolio boards (Peak XV, Sequoia, Lightspeed, Bessemer…) with direct ATS links
+  getro: 0.65, // curated VC portfolio boards (Accel, Khosla, General Catalyst…) with direct ATS links
   hirist: 0.55,
   cutshort: 0.55,
   instahyre: 0.6,

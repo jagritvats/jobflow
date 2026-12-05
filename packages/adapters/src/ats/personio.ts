@@ -1,4 +1,5 @@
 import type { ExperienceRange, LevelBand, RawPosting } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { decodeEntities, htmlToText, httpStatus, httpText, liveFromStatus, type FetchTarget, type LivenessTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -125,8 +126,8 @@ function toRawPostings(positions: PersonioPosition[], host: string): RawPosting[
       jdHtml: p.sections.map((s) => s.html).join("\n") || null,
       locationRaw: places.length ? `${remote ? "Remote - " : ""}${places.join("; ")}` : remote ? "Remote" : null,
       applyUrl: `https://${host}/job/${p.id}`,
-      salaryRaw: p.salary?.currency && (Number(p.salary.min) > 0 || Number(p.salary.max) > 0)
-        ? `${p.salary.currency} ${[p.salary.min, p.salary.max].filter((x) => Number(x) > 0).map((x) => String(Math.round(Number(x)))).join(" - ")}${p.salary.type ? ` ${p.salary.type}` : ""}`
+      salaryRaw: p.salary?.currency
+        ? formatRangeRaw(parseNum(p.salary.min), parseNum(p.salary.max), p.salary.currency, p.salary.type || null)
         : null,
       postedAt: Number.isFinite(t) ? new Date(t).toISOString() : null,
       levelHint: PERSONIO_LEVELS[p.seniority] ?? (p.employmentType === "intern" || p.employmentType === "working_student" ? "intern" : null),

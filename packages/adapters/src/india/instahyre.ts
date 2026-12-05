@@ -1,4 +1,6 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
+import { jobPostingLd } from "../ats/talentbrew.js";
+import { extractLdSalary } from "../salary-raw.js";
 import { htmlToText, httpJson, httpText, mapPool, httpStatus, liveFromStatus, type FetchTarget, type SourceAdapter, type LivenessTarget, type SearchCaps, type SearchTargetContext } from "../types.js";
 import { inIndia, queryTerms } from "../search.js";
 
@@ -85,13 +87,15 @@ export class InstahyreAdapter implements SourceAdapter {
     const enriched = await mapPool(newest, 3, async (i) => {
       const detail = await httpJson<IhDetail>(`https://www.instahyre.com/api/v1/employer_public_jobs/${i.id}`);
       const page = i.public_url ? await httpText(i.public_url) : null;
-      const datePosted = page?.match(/"datePosted"\s*:\s*"([^"]+)"/)?.[1] ?? null;
-      return { i, detail, datePosted };
+      const ld = page ? jobPostingLd(page) : null;
+      const datePosted = ld?.datePosted ?? page?.match(/"datePosted"\s*:\s*"([^"]+)"/)?.[1] ?? null;
+      const salaryRaw = extractLdSalary(ld as Record<string, unknown> | null);
+      return { i, detail, datePosted, salaryRaw };
     });
 
     return enriched
       .filter(({ detail }) => detail?.is_active !== false)
-      .map(({ i, detail, datePosted }) => {
+      .map(({ i, detail, datePosted, salaryRaw }) => {
         const lo = detail?.workex_min;
         const hi = detail?.workex_max;
         const exp = lo != null ? `Experience: ${lo}${hi != null && hi > lo ? `-${hi}` : "+"} years\n` : "";
@@ -110,7 +114,7 @@ export class InstahyreAdapter implements SourceAdapter {
           jdHtml: detail?.description ?? null,
           locationRaw: `${remote ? "Remote - India; " : ""}${locs.filter((l) => !/work from home/i.test(l)).join("; ")}${locs.length ? ", India" : "India"}`,
           applyUrl: i.public_url ?? `https://www.instahyre.com/job-${i.id}/`,
-          salaryRaw: null,
+          salaryRaw,
           postedAt: datePosted,
           experienceHint: lo != null ? { min: lo, max: hi != null && hi >= lo ? hi : null } : undefined,
           fetchedAt: new Date(),

@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw, periodLabel } from "../salary-raw.js";
 import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, type LivenessTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -6,6 +7,25 @@ import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, typ
  *   GET https://api.ashbyhq.com/posting-api/job-board/{boardName}?includeCompensation=true
  * boardName is case-sensitive (e.g. "openai", "Deel", "Linear", "ramp").
  */
+
+export interface AshbyCompComponent {
+  summary?: string;
+  compensationType?: string;
+  interval?: string;
+  currencyCode?: string;
+  minValue?: number | null;
+  maxValue?: number | null;
+}
+
+export interface AshbyCompensation {
+  compensationTierSummary?: string;
+  summaryComponents?: AshbyCompComponent[];
+  compensationTiers?: Array<{
+    title?: string;
+    tierSummary?: string;
+    components?: AshbyCompComponent[];
+  }>;
+}
 
 interface AshbyJob {
   id: string;
@@ -21,10 +41,7 @@ interface AshbyJob {
   jobUrl?: string;
   applyUrl?: string;
   publishedAt?: string;
-  compensation?: {
-    compensationTierSummary?: string;
-    summaryComponents?: Array<{ summary?: string }>;
-  };
+  compensation?: AshbyCompensation;
 }
 interface AshbyResponse {
   jobs: AshbyJob[];
@@ -54,10 +71,6 @@ export class AshbyAdapter implements SourceAdapter {
     const jobs = target.limit ? data.jobs.slice(0, target.limit) : data.jobs;
     return jobs.map((j) => {
       const jdText = j.descriptionPlain || htmlToText(j.descriptionHtml);
-      const salaryRaw =
-        j.compensation?.compensationTierSummary ??
-        j.compensation?.summaryComponents?.map((c) => c.summary).filter(Boolean).join(" / ") ??
-        null;
       return {
         source: "ashby",
         tier: "tier1",
@@ -70,13 +83,41 @@ export class AshbyAdapter implements SourceAdapter {
         jdHtml: j.descriptionHtml ?? null,
         locationRaw: ashbyLocation(j),
         applyUrl: j.applyUrl ?? j.jobUrl ?? null,
-        salaryRaw,
+        salaryRaw: ashbySalary(j.compensation),
         postedAt: j.publishedAt ?? null,
         fetchedAt: new Date(),
         raw: j as unknown as Record<string, unknown>,
       } satisfies RawPosting;
     });
   }
+}
+
+/** Prefer structured Salary components in `compensationTiers` (then `summaryComponents`), falling back to text summaries. */
+export function ashbySalary(comp: AshbyCompensation | null | undefined): string | null {
+  if (!comp) return null;
+  const fromTiers: string[] = [];
+  for (const tier of comp.compensationTiers ?? []) {
+    for (const c of tier.components ?? []) {
+      if (c.compensationType?.toLowerCase() !== "salary") continue;
+      const formatted = formatRangeRaw(c.minValue, c.maxValue, c.currencyCode, periodLabel(c.interval));
+      if (formatted && !fromTiers.includes(formatted)) fromTiers.push(formatted);
+    }
+  }
+  if (fromTiers.length) return fromTiers.join(" / ");
+
+  const fromSummaryComp: string[] = [];
+  for (const c of comp.summaryComponents ?? []) {
+    if (c.compensationType?.toLowerCase() !== "salary") continue;
+    const formatted = formatRangeRaw(c.minValue, c.maxValue, c.currencyCode, periodLabel(c.interval));
+    if (formatted && !fromSummaryComp.includes(formatted)) fromSummaryComp.push(formatted);
+  }
+  if (fromSummaryComp.length) return fromSummaryComp.join(" / ");
+
+  return (
+    comp.compensationTierSummary?.trim() ||
+    comp.summaryComponents?.map((c) => c.summary?.trim()).filter(Boolean).join(" / ") ||
+    null
+  );
 }
 
 /**

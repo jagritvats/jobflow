@@ -1,4 +1,5 @@
 import type { LevelBand, RawPosting } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, type LivenessTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -118,11 +119,9 @@ export function recruiteeDate(s: string | null): string | null {
 
 function recruiteeSalary(s: RecruiteeOffer["salary"]): string | null {
   if (!s || !s.currency) return null;
-  const lo = Number(s.min);
-  const hi = Number(s.max);
-  if (!(lo > 0) && !(hi > 0)) return null;
-  const range = lo > 0 && hi > 0 ? `${lo} - ${hi}` : String(lo > 0 ? lo : hi);
-  return `${s.currency} ${range}${s.period ? ` per ${s.period}` : ""}`;
+  const lo = parseNum(s.min);
+  const hi = parseNum(s.max);
+  return formatRangeRaw(lo, hi, s.currency, s.period ? `per ${s.period}` : null);
 }
 
 /** Recruitee's experience buckets; "mid_level"/"experienced" are left to the title. */

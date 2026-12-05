@@ -1,4 +1,5 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { htmlToText, httpJson, mapPool, httpStatus, liveFromStatus, type FetchTarget, type SourceAdapter, type LivenessTarget, type SearchCaps, type SearchTargetContext } from "../types.js";
 import { inIndia, queryCity, queryTerms } from "../search.js";
 
@@ -28,6 +29,11 @@ interface TjListJob {
   skills?: string;
   description?: string;
   jobDetailUrl?: string;
+  salary?: string | null;
+  lowSalary?: number | string | null;
+  highSalary?: number | string | null;
+  ctc?: string | null;
+  currency?: string | null;
 }
 interface TjList {
   jobs?: TjListJob[];
@@ -41,6 +47,11 @@ interface TjDetail {
   externalJobsLink?: string | null;
   locationNames?: string[];
   companyName?: string;
+  salary?: string | null;
+  lowSalary?: number | string | null;
+  highSalary?: number | string | null;
+  ctc?: string | null;
+  currency?: string | null;
 }
 
 export class TimesJobsAdapter implements SourceAdapter {
@@ -132,7 +143,7 @@ export class TimesJobsAdapter implements SourceAdapter {
         locationRaw: places ? `${places}${/india/i.test(places) ? "" : ", India"}` : "India",
         // the employer's own posting when TimesJobs has it — trust + board discovery
         applyUrl: d?.externalJobsLink || j.jobDetailUrl || null,
-        salaryRaw: null,
+        salaryRaw: timesJobsSalary(d, j),
         postedAt: j.postDate ?? d?.postedAt ?? null,
         experienceHint: lo != null && lo >= 0 ? { min: lo, max: hi != null && hi >= lo ? hi : null } : undefined,
         fetchedAt: new Date(),
@@ -140,4 +151,26 @@ export class TimesJobsAdapter implements SourceAdapter {
       } satisfies RawPosting;
     });
   }
+}
+
+const TJ_PLACEHOLDER = /^(?:as per industry(?:\s+standards)?|not disclosed|best in industry|competitive|negotiable|confidential|n\/a|na|tbd|open|unspecified|0(?:\s*-\s*0)?)$/i;
+
+type TjSalaryFields = {
+  salary?: string | null;
+  lowSalary?: number | string | null;
+  highSalary?: number | string | null;
+  ctc?: string | null;
+  currency?: string | null;
+};
+
+/** Extract TimesJobs salary / CTC / lowSalary-highSalary, skipping boilerplate like "As per Industry Standards". */
+export function timesJobsSalary(detail?: TjSalaryFields | null, list?: TjSalaryFields | null): string | null {
+  for (const s of [detail?.salary, list?.salary, detail?.ctc, list?.ctc]) {
+    const trimmed = typeof s === "string" ? s.trim() : "";
+    if (trimmed && !TJ_PLACEHOLDER.test(trimmed) && /\d/.test(trimmed)) return trimmed;
+  }
+  const lo = parseNum(detail?.lowSalary ?? list?.lowSalary);
+  const hi = parseNum(detail?.highSalary ?? list?.highSalary);
+  const cur = (detail?.currency ?? list?.currency)?.trim() || "INR";
+  return formatRangeRaw(lo, hi, cur);
 }

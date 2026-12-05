@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw, periodLabel } from "../salary-raw.js";
 import { asNumber, asString, extractNextData } from "./parse.js";
 
 /**
@@ -190,16 +191,13 @@ function locationOf(job: Record<string, unknown>): string | null {
   return where || null;
 }
 
-/** "USD 179800 - 258500 per year" / "INR 480000 - 780000"; null when no figure is stated. */
+/** "USD 179800 - 258500 per year" / "INR 480000 - 780000" / "up to USD 150000 per year"; null when no figure is stated. */
 function salaryOf(v: unknown): string | null {
   if (!v || typeof v !== "object") return null;
   const s = v as { currency?: unknown; min?: unknown; max?: unknown; unit?: unknown };
   const lo = asNumber(s.min);
   const hi = asNumber(s.max);
-  if ((lo == null || lo <= 0) && (hi == null || hi <= 0)) return null;
-  const cur = asString(s.currency) ?? "";
-  const unit = (asString(s.unit) ?? "").toLowerCase();
-  const per = /hour/.test(unit) ? " per hour" : /month/.test(unit) ? " per month" : /year|annual/.test(unit) ? " per year" : "";
-  const band = lo != null && hi != null && hi >= lo ? `${lo} - ${hi}` : String(lo ?? hi);
-  return `${cur} ${band}${per}`.trim();
+  const cur = asString(s.currency) ?? null;
+  const per = periodLabel(asString(s.unit));
+  return formatRangeRaw(lo, hi, cur, per);
 }

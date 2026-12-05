@@ -1,4 +1,5 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
+import { formatRangeRaw, periodLabel } from "../salary-raw.js";
 import { httpJson, type FetchTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { crossCapped, queryCity, queryCountries, queryTerms } from "../search.js";
 import { highlightedToText } from "./text.js";
@@ -181,19 +182,15 @@ function careerjetLocation(place: string, inIndia: boolean): string | null {
 }
 
 /**
- * Structured pay only, annualised: yearly as-is, monthly ×12. Weekly/daily/hourly rates
- * are skipped — annualising them is a guess, and a stated salary is parsed with high
- * confidence, which the salary floor may hard-exclude on (invariant #4). The free-text
- * `salary` string is deliberately not used: it doesn't say which period it is.
+ * Structured pay with any 3-letter ISO currency code and stated period (`Y`/`M`/`W`/`D`/`H`).
+ * Preserving the stated period (`per month`, `per hour`, etc.) lets core annualise and set
+ * confidence accurately (sub-annual hourly/daily/weekly rates never hard-exclude). The
+ * free-text `salary` string is deliberately not used: it often omits the period.
  */
 function careerjetSalary(j: CareerjetJob): string | null {
-  const cur = j.salary_currency_code?.toUpperCase();
-  if (!cur || !["INR", "USD", "EUR", "GBP"].includes(cur)) return null;
-  const mult = j.salary_type === "Y" ? 1 : j.salary_type === "M" ? 12 : 0;
-  if (!mult) return null;
-  const min = j.salary_min && j.salary_min > 0 ? Math.round(j.salary_min * mult) : null;
-  const max = j.salary_max && j.salary_max > 0 ? Math.round(j.salary_max * mult) : null;
-  if (min == null && max == null) return null;
-  if (min != null && max != null && max !== min) return `${cur} ${min} - ${max}`;
-  return `${cur} ${min ?? max}`;
+  const cur = j.salary_currency_code?.trim().toUpperCase();
+  if (!cur || !/^[A-Z]{3}$/.test(cur)) return null;
+  const period = periodLabel(j.salary_type);
+  if (!period) return null;
+  return formatRangeRaw(j.salary_min, j.salary_max, cur, period);
 }

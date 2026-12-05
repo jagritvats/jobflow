@@ -47,6 +47,8 @@ export const SOURCE_RICHNESS: readonly SourceKind[] = [
   "cutshort",
   "instahyre",
   "wellfound",
+  "consider",
+  "getro",
   "yc",
   "peerlist",
   "timesjobs",

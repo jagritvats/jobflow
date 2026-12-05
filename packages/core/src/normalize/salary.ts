@@ -31,9 +31,12 @@ import { PERIOD_FACTOR } from "../salary/period.js";
  * (`store_meta.salary_parse_version`); `pollAll` re-parses stored postings once when this is
  * newer, so a local install picks up an extractor fix on its next sync. BUMP IT whenever
  * `parseStatedSalary` returns something different for the same input.
- * History: 1 = stated period / basis / equity, country-resolved "$" / "kr" / "¥", inferred months.
+ * History:
+ *   1 = stated period / basis / equity, country-resolved "$" / "kr" / "¥", inferred months.
+ *   2 = period detected before INR lakhs scaling (fixes "₹500/hr"); postfix NOT_PAY guard
+ *       (rejects "$500k ARR" / "$2M funding"); adapter structured salary fixes.
  */
-export const SALARY_PARSE_VERSION = 1;
+export const SALARY_PARSE_VERSION = 2;
 export const SALARY_PARSE_VERSION_KEY = "salary_parse_version";
 
 export interface SalaryParseOptions {
@@ -136,6 +139,8 @@ const RANGE_SEP = /^\s*(?:\/\s*(?:yr|year|mo|month|hr|hour|h|day|wk|week)\.?)?\s
 const PAY_WORD = /\b(salary|salaries|compensation|pay|pays|paid|ctc|stipend|remuneration|wages?|ote|on[- ]target earnings|earnings?|per annum|annual base|base (?:salary|pay|compensation)|pay (?:range|band|scale)|hiring range|package|lpa|day rate|daily rate|hourly rate|pay rate|rate of pay|gehalt|salaire|salario|wynagrodzenie|lön)\b/i;
 /** Words that make a nearby figure a company metric or a one-off, not pay. */
 const NOT_PAY = /\b(raised|raising|funding|funded|valuation|valued|revenue|arr|gmv|tpv|turnover|market cap\w*|series [a-f]|seed|invest\w*|customers?|users|merchants|transactions?|volume|donat\w*|prize|award)\b/i;
+/** Business metric directly FOLLOWING an amount ("$500k ARR", "$2M in funding", "$100k GMV"). */
+const NOT_PAY_AFTER = /^\s*(?:in\s+)?(?:arr|mrr|gmv|tpv|revenue|funding|valuation|raised|aum|turnover|market cap|transactions?|volume|users|customers?|merchants|downloads?)\b/i;
 /** The amount directly modifies a perk / one-off / an equity grant ("$15,000 signing bonus", "$20k in RSUs"). */
 const PERK_AFTER = /^\s*(?:(?:annual|yearly|one[- ]time|signing|sign[- ]on|joining|referral|relocation|learning|education|wellness|home[- ]office|wfh|internet|phone|equipment|travel|meal|health)\s+)?(?:bonus|budget|allowance|reimbursement|credits?|grant|fund)\b|^\s*(?:learning|education|wellness|home[- ]office|wfh|internet|phone|equipment)\s+stipend\b|^\s*(?:in|of|worth of)\s+(?:rsus?|equity|stock(?:\s+options)?|esops?|share options|options)\b|^\s*(?:in\s+)?(?:rsus?|equity|stock|esops?|options?)\s+(?:grants?|awards?|refresh\w*|vesting)\b/i;
 
@@ -296,6 +301,7 @@ function buildCandidate(text: string, a: Token, b: Token | null, opts: SalaryPar
   const end = (b ?? a).end;
   if (COMPOUND_AFTER.test(text.slice(end)) || (b && COMPOUND_AFTER.test(text.slice(a.end)))) return null;
   if (PERK_AFTER.test(text.slice(end, end + 40))) return null;
+  if (!structured && NOT_PAY_AFTER.test(text.slice(end, end + 30))) return null;
 
   // ── currency: a code / qualified mark on either end beats an ambiguous one; an Indian unit
   //    (LPA, lakh, crore) is itself a currency mark ──
@@ -320,14 +326,7 @@ function buildCandidate(text: string, a: Token, b: Token | null, opts: SalaryPar
     explicit = false;
   }
 
-  // ── values: a scale written once covers both ends ("28-36 LPA", "USD 150-200K") ──
-  const scaleA = a.scale ?? (b?.scale && a.raw < 1000 ? b.scale : null);
-  const scaleB = b ? (b.scale ?? (a.scale && b.raw < 1000 ? a.scale : null)) : null;
-  let lo = scaleValue(a.raw, scaleA, currency, structured);
-  let hi = b ? scaleValue(b.raw, scaleB, currency, structured) : null;
-  if (lo == null || (b && hi == null)) return null;
-
-  // ── pay period → annual. After the figure first, then the NEAREST period word before ──
+  // ── pay period (detect BEFORE scaling so structured "₹500/hr" isn't scaled as ₹500L/hr!) ──
   let period: SalaryPeriod | null = null;
   const after = text.slice(end, end + 40);
   for (const [re, p] of PERIOD_AFTER) if (!period && re.test(after)) period = p;
@@ -335,6 +334,15 @@ function buildCandidate(text: string, a: Token, b: Token | null, opts: SalaryPar
   if (!period && b) for (const [re, p] of PERIOD_AFTER) if (!period && re.test(text.slice(a.end, b.start))) period = p;
   if (!period) period = nearestPeriodBefore(text.slice(Math.max(0, start - 40), start));
   if (scales.includes("lpa")) period = "year";
+
+  // ── values: a scale written once covers both ends ("28-36 LPA", "USD 150-200K") ──
+  const scaleA = a.scale ?? (b?.scale && a.raw < 1000 ? b.scale : null);
+  const scaleB = b ? (b.scale ?? (a.scale && b.raw < 1000 ? a.scale : null)) : null;
+  const subAnnualPeriod = period != null && period !== "year";
+  let lo = scaleValue(a.raw, scaleA, currency, structured, subAnnualPeriod);
+  let hi = b ? scaleValue(b.raw, scaleB, currency, structured, subAnnualPeriod) : null;
+  if (lo == null || (b && hi == null)) return null;
+
   let inferred = false;
   const ann = (p: SalaryPeriod | null) => ({ lo: lo! * PERIOD_FACTOR[p ?? "year"], hi: hi != null ? hi * PERIOD_FACTOR[p ?? "year"] : null });
   let v = ann(period);
@@ -425,11 +433,14 @@ function firstAfter<T>(table: Array<[RegExp, T]>, after: string): T | null {
   return best?.v ?? null;
 }
 
-/** Apply the written scale; a bare INR figure < 1000 in a salary FIELD means lakhs ("20-30"). */
-function scaleValue(raw: number, scale: string | null, currency: string, structured: boolean): number | null {
+/** Apply the written scale; a bare annual INR figure < 1000 in a salary FIELD means lakhs ("20-30"). */
+function scaleValue(raw: number, scale: string | null, currency: string, structured: boolean, subAnnualPeriod = false): number | null {
   if (!Number.isFinite(raw) || raw <= 0) return null;
   if (scale) return raw * (SCALE[scale] ?? 1);
-  if (currency === "INR" && raw < 1000) return structured ? raw * 1e5 : null;
+  if (currency === "INR" && raw < 1000) {
+    if (subAnnualPeriod) return raw;
+    return structured ? raw * 1e5 : null;
+  }
   return raw;
 }
 

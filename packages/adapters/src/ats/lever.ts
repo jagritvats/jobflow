@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw, periodLabel } from "../salary-raw.js";
 import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, type SourceAdapter, type LivenessTarget } from "../types.js";
 
 /**
@@ -6,6 +7,13 @@ import { htmlToText, httpJson, httpStatus, liveFromStatus, type FetchTarget, typ
  *   GET https://api.lever.co/v0/postings/{slug}?mode=json
  * Slugs are case-sensitive lowercase.
  */
+
+export interface LeverSalaryRange {
+  min?: number | null;
+  max?: number | null;
+  currency?: string | null;
+  interval?: string | null;
+}
 
 interface LeverJob {
   id: string;
@@ -17,6 +25,7 @@ interface LeverJob {
   description?: string;
   additionalPlain?: string;
   categories?: { commitment?: string; location?: string; team?: string };
+  salaryRange?: LeverSalaryRange | null;
   salaryDescriptionPlain?: string;
 }
 
@@ -55,11 +64,20 @@ export class LeverAdapter implements SourceAdapter {
         jdHtml: j.description ?? null,
         locationRaw: j.categories?.location ?? null,
         applyUrl: j.applyUrl ?? j.hostedUrl ?? null,
-        salaryRaw: j.salaryDescriptionPlain ?? null,
+        salaryRaw: leverSalary(j.salaryRange, j.salaryDescriptionPlain),
         postedAt: j.createdAt ? new Date(j.createdAt).toISOString() : null,
         fetchedAt: new Date(),
         raw: j as unknown as Record<string, unknown>,
       } satisfies RawPosting;
     });
   }
+}
+
+/** Prefer Lever's structured `salaryRange`, falling back to `salaryDescriptionPlain`. */
+export function leverSalary(range: LeverSalaryRange | null | undefined, plain?: string | null): string | null {
+  if (range) {
+    const formatted = formatRangeRaw(range.min, range.max, range.currency, periodLabel(range.interval));
+    if (formatted) return formatted;
+  }
+  return plain?.trim() || null;
 }

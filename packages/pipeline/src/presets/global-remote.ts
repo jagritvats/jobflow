@@ -43,6 +43,32 @@ export const GLOBAL_REMOTE_PRESET: DiscoveryPreset = {
     // hour, which the adapter enforces per target; `slow` keeps request-bound refreshes off it.
     // "anywhere" is Jobicy's worldwide geo (~30 roles a week, every function).
     { id: "global-remote.jobicy", source: "jobicy", slow: true, targets: [{ limit: 100, params: { geo: "anywhere" } }] },
+    {
+      id: "global-remote.consider",
+      source: "consider",
+      targets: [
+        { limit: 50, params: { host: "jobs.sequoiacap.com", label: "Sequoia", remote: true, jobFunctions: "Engineering" } },
+        { limit: 50, params: { host: "jobs.lsvp.com", label: "Lightspeed", remote: true, jobFunctions: "Engineering" } },
+        { limit: 50, params: { host: "jobs.firstround.com", label: "First Round", remote: true, jobFunctions: "Engineering" } },
+        { limit: 50, params: { host: "jobs.bvp.com", label: "Bessemer", remote: true, jobFunctions: "Engineering" } },
+      ],
+    },
+    {
+      id: "global-remote.getro",
+      source: "getro",
+      targets: [
+        { limit: 50, params: { host: "jobs.accel.com", label: "Accel", workMode: "remote", jobFunctions: "Software Engineering" } },
+        { limit: 50, params: { host: "jobs.khoslaventures.com", label: "Khosla Ventures", workMode: "remote", jobFunctions: "Software Engineering" } },
+        { limit: 50, params: { host: "jobs.generalcatalyst.com", label: "General Catalyst", workMode: "remote", jobFunctions: "Software Engineering" } },
+        { limit: 50, params: { host: "jobs.craftventures.com", label: "Craft Ventures", workMode: "remote", jobFunctions: "Software Engineering" } },
+        { limit: 50, params: { host: "jobs.techstars.com", label: "Techstars", workMode: "remote", jobFunctions: "Software Engineering" } },
+      ],
+    },
+    {
+      id: "global-remote.yc",
+      source: "yc",
+      targets: [{ limit: 50, params: { role: "software-engineer", location: "remote" } }],
+    },
   ],
   seedCompanies: REMOTE_FIRST_COMPANIES,
   telegramChannels: [],

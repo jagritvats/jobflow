@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw } from "../salary-raw.js";
 import { htmlToText } from "../types.js";
 import { asNumber, asString, decodeEntities, tryParseJson } from "./parse.js";
 
@@ -106,6 +107,8 @@ function darwinboxJobToRaw(j: unknown, board: DarwinboxBoard, companyName: strin
   const expLine = exp ? `Experience: ${exp.min ?? 0}${exp.max != null ? `-${exp.max}` : "+"} years\n` : "";
   const dept = clean(asString(job.department_name_only) ?? asString(job.department_name) ?? "");
 
+  const locationRaw = locationOf(job);
+
   return {
     source: "darwinbox",
     tier: "tier3",
@@ -116,9 +119,9 @@ function darwinboxJobToRaw(j: unknown, board: DarwinboxBoard, companyName: strin
     title,
     jdText: `${expLine}${dept ? `Department: ${dept}\n` : ""}${jdBody}`.trim(),
     jdHtml: jdHtml || null,
-    locationRaw: locationOf(job),
+    locationRaw,
     applyUrl: darwinboxJobUrl(board, id),
-    salaryRaw: salaryOf(job),
+    salaryRaw: salaryOf(job, locationRaw),
     postedAt: postedAtOf(job),
     experienceHint: exp ?? undefined,
     fetchedAt: new Date(),
@@ -172,18 +175,18 @@ function postedAtOf(job: Record<string, unknown>): string | null {
   return created && Number.isFinite(Date.parse(created)) ? new Date(created).toISOString() : null;
 }
 
-/** Salary only when the tenant publishes one (most don't) — never invented. */
-function salaryOf(job: Record<string, unknown>): string | null {
+/** Salary only when the tenant publishes one (most don't) — never invented; only default INR for India jobs. */
+function salaryOf(job: Record<string, unknown>, locationRaw: string | null): string | null {
   const lo = numOrNull(job.salary_min);
   const hi = numOrNull(job.salary_max);
-  if (lo == null && hi == null) {
-    const range = clean(asString(job.salary_range) ?? "");
-    return range || null;
-  }
-  const cur = clean(asString(job.salary_currency) ?? "") || "INR";
-  const per = clean(asString(job.salary_timeframe) ?? "");
-  const band = lo != null && hi != null ? `${lo} - ${hi}` : String(lo ?? hi);
-  return `${cur} ${band}${per ? ` ${per}` : ""}`;
+  const country = clean(asString(job.country) ?? "");
+  const isIndia = /\bindia\b/i.test(locationRaw ?? "") || /^india$/i.test(country);
+  const cur = clean(asString(job.salary_currency) ?? "") || (isIndia ? "INR" : null);
+  const per = clean(asString(job.salary_timeframe) ?? "") || null;
+  const ranged = formatRangeRaw(lo, hi, cur, per);
+  if (ranged) return ranged;
+  const range = clean(asString(job.salary_range) ?? "");
+  return range || null;
 }
 
 function numOrNull(v: unknown): number | null {

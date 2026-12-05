@@ -40,6 +40,9 @@ import { JSearchAdapter } from "./aggregators/jsearch.js";
 import { HnWhoIsHiringAdapter } from "./hn/whoishiring.js";
 import { RssFeedAdapter } from "./feeds/rss.js";
 import { JsonFeedAdapter } from "./feeds/jsonfeed.js";
+import { GetroAdapter } from "./vc/getro.js";
+import { ConsiderAdapter } from "./vc/consider.js";
+import { YcJobsAdapter } from "./vc/yc.js";
 
 /** Singleton adapters keyed by source. Add a source = register one line here. */
 export const ADAPTERS: Record<string, SourceAdapter> = {
@@ -87,6 +90,10 @@ export const ADAPTERS: Record<string, SourceAdapter> = {
   instahyre: new InstahyreAdapter(),
   wellfound: new WellfoundAdapter(),
   reddit: new RedditHiringAdapter(),
+  // VC portfolio & startup job boards (tier 2: public APIs + direct ATS links for harvesting)
+  getro: new GetroAdapter(),
+  consider: new ConsiderAdapter(),
+  yc: new YcJobsAdapter(),
   // user-configured feeds (tier 1): fetched only through the SSRF guard (net.ts)
   rss: new RssFeedAdapter(),
   json_feed: new JsonFeedAdapter(),

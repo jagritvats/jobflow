@@ -1,4 +1,5 @@
 import type { LevelBand, RawPosting, SearchQuery } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { htmlToText, httpJson, httpStatus, type FetchTarget, type LivenessTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { crossCapped, queryCountries, queryTerms } from "../search.js";
 
@@ -140,11 +141,10 @@ export function parseJobicyJobs(jobs: JobicyJob[]): RawPosting[] {
     const id = String(j.id ?? "");
     if (!id || !j.jobTitle?.trim() || !j.companyName?.trim() || seen.has(id)) continue;
     seen.add(id);
-    const lo = Number(j.salaryMin);
-    const hi = Number(j.salaryMax);
-    const pay = j.salaryCurrency && (lo > 0 || hi > 0)
-      ? `${j.salaryCurrency} ${[lo, hi].filter((x) => x > 0).join(" - ")}${j.salaryPeriod ? ` per ${PERIOD[j.salaryPeriod] ?? j.salaryPeriod}` : ""}`
-      : null;
+    const lo = parseNum(j.salaryMin);
+    const hi = parseNum(j.salaryMax);
+    const period = j.salaryPeriod ? `per ${PERIOD[j.salaryPeriod] ?? j.salaryPeriod}` : null;
+    const pay = j.salaryCurrency ? formatRangeRaw(lo, hi, j.salaryCurrency, period) : null;
     const geo = (j.jobGeo ?? "").replace(/\s*,\s*/g, ", ").trim();
     const t = j.pubDate ? Date.parse(j.pubDate) : NaN;
     out.push({

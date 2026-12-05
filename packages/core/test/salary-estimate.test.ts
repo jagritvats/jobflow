@@ -3,15 +3,21 @@ import {
   calibrateByMarket,
   calibrateSalaryScores,
   calibrationKey,
+  companyPayTierOf,
   type BacktestRow,
   compSampleOf,
   convertCurrency,
+  describePay,
   estimateSalary,
   estimateTargetOf,
   formatSalary,
   ladderRatio,
+  nearestSalaryTickIndex,
+  payCurrencyOf,
+  payMeetsMinimum,
   salaryLevelOf,
   salaryMarketOf,
+  salarySliderTicks,
   weightedQuantile,
   type CompSample,
   type EstimateTarget,
@@ -355,5 +361,87 @@ describe("estimateTargetOf", () => {
   it("has no target without a market", () => {
     const p = posting({ location: { mode: "onsite", city: null, country: null, timezone: null, remoteGeo: "unknown", sponsorship: null, confidence: 0.3 } });
     expect(estimateTargetOf(p)).toBeNull();
+  });
+});
+
+describe("salary engine & filter fixes", () => {
+  const loc = (o: Partial<Posting["location"]>): Posting["location"] => ({
+    mode: "onsite", city: null, country: null, timezone: null, remoteGeo: "unknown", sponsorship: null, confidence: 0.8, ...o,
+  });
+
+  it("prices multi-country remote open to India as REMOTE (USD), not IN (INR)", () => {
+    const multi = loc({ mode: "remote", remoteGeo: "india_ok", country: "United States", countries: ["US", "GB", "IN"] });
+    expect(salaryMarketOf(multi)).toBe("REMOTE");
+    const indiaOnly = loc({ mode: "remote", remoteGeo: "india_ok", country: "India", countries: ["IN"] });
+    expect(salaryMarketOf(indiaOnly)).toBe("IN");
+  });
+
+  it("prices single-country remote in its own market (CA) and refuses unmapped countries (BR) instead of USD", () => {
+    expect(salaryMarketOf(loc({ mode: "remote", remoteGeo: "country_only", country: "Canada", countries: ["CA"] }))).toBe("CA");
+    expect(salaryMarketOf(loc({ mode: "remote", remoteGeo: "country_only", country: "Brazil", countries: ["BR"] }))).toBeNull();
+  });
+
+  it("does not pool non-EUR European countries (CH/PL) into EU (EUR)", () => {
+    expect(salaryMarketOf(loc({ country: "Germany", countries: ["DE"] }))).toBe("EU");
+    expect(salaryMarketOf(loc({ country: "Switzerland", countries: ["CH"] }))).toBeNull();
+    expect(salaryMarketOf(loc({ country: "Poland", countries: ["PL"] }))).toBeNull();
+  });
+
+  it("excludes agency postings from corpus comparables", () => {
+    const p = posting({
+      postedByAgency: true,
+      salary: { min: 10 * L, max: 15 * L, currency: "INR", source: "jd_direct", confidence: "high" },
+      location: loc({ country: "India", city: "Bengaluru" }),
+    });
+    expect(compSampleOf(p)).toBeNull();
+  });
+
+  it("does not let market-only calibration crush employer-verified confidence", () => {
+    const own: SalaryBenchmark = {
+      source: "levelsfyi_company", scope: "company", currency: "INR",
+      median: 45 * L, lo: 36 * L, hi: 55 * L, level: 3, reliability: 0.55, detail: "levels.fyi Acme L5",
+    };
+    const mkt = spread(12, 16 * L, 20 * L);
+    const est = estimateSalary(target(), mkt, [own], new Date(), { factor: 0.56, n: 60 })!;
+    expect(est.confidenceScore).toBeGreaterThanOrEqual(0.55);
+  });
+
+  it("stratifies corpus comps by company tier when known", () => {
+    expect(companyPayTierOf(["global", "fintech"])).toBe("global");
+    expect(companyPayTierOf(["services"])).toBe("services");
+    const globalComps = spread(6, 42 * L, 48 * L, { companyTier: "global" });
+    const svcComps = spread(12, 12 * L, 16 * L, { companyTier: "services" });
+    const globalEst = estimateSalary(target({ companyTier: "global" }), [...globalComps, ...svcComps])!;
+    const svcEst = estimateSalary(target({ companyTier: "services" }), [...globalComps, ...svcComps])!;
+    expect(globalEst.median).toBeGreaterThan(svcEst.median * 1.5);
+  });
+
+  it("payCurrencyOf ignores default USD on unstated postings and resolves stated/estimate/location", () => {
+    expect(payCurrencyOf(posting({
+      salary: { min: null, max: null, currency: "USD", source: "none", confidence: "low" },
+      location: loc({ country: "India", city: "Bengaluru" }),
+    }))).toEqual({ currency: "INR", source: "location" });
+    expect(payCurrencyOf(posting({
+      salary: { min: 120_000, max: 160_000, currency: "USD", source: "jd_direct", confidence: "high" },
+      location: loc({ country: "India", city: "Bengaluru" }),
+    }))).toEqual({ currency: "USD", source: "stated" });
+  });
+
+  it("describePay exposes structured currency/min/max/median and payMeetsMinimum handles FX + unpriced", () => {
+    const p = posting({
+      salary: { min: 120_000, max: 150_000, currency: "USD", source: "jd_direct", confidence: "high" },
+      location: loc({ mode: "remote", remoteGeo: "worldwide" }),
+    });
+    const view = describePay(p, { currency: "INR" })!;
+    expect(view.currency).toBe("USD");
+    expect(view.min).toBe(120_000);
+    expect(view.max).toBe(150_000);
+    // $150k ≈ ₹1.4Cr → passes ₹1Cr slider, fails ₹2Cr slider
+    expect(payMeetsMinimum(view, 10_000_000, "INR")).toBe("pass");
+    expect(payMeetsMinimum(view, 20_000_000, "INR")).toBe("below_stated");
+    expect(payMeetsMinimum(null, 2_000_000, "INR")).toBe("pass");
+    expect(payMeetsMinimum(null, 2_000_000, "INR", { hideUnpriced: true })).toBe("unpriced");
+    expect(salarySliderTicks("INR")[1]).toBe(500_000);
+    expect(nearestSalaryTickIndex(3_100_000, salarySliderTicks("INR"))).toBe(6);
   });
 });

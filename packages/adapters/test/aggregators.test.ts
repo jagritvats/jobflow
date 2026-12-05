@@ -161,7 +161,7 @@ describe("Careerjet (en_IN)", () => {
       locationRaw: "Bengaluru, Karnataka, India",
       applyUrl: "https://jobviewtrack.com/v2/abc123",
       postedAt: "2026-09-23T19:13:43.000Z",
-      salaryRaw: "INR 1200000 - 1800000",
+      salaryRaw: "INR 1200000 - 1800000 per year",
     });
     expect(b!.locationRaw).toBe("Remote - India");
     expect(c!.locationRaw).toBe("Pune, India");
@@ -172,10 +172,31 @@ describe("Careerjet (en_IN)", () => {
     expect(new Set([a, b, c].map((r) => r!.atsJobId)).size).toBe(3);
   });
 
-  it("annualises monthly pay, drops hourly, and remote parses as India-eligible", () => {
+  it("preserves monthly and hourly periods, accepts any 3-letter ISO currency, and remote parses as India-eligible", () => {
     const [, b, c] = parseCareerjetResponse(CAREERJET, "en_IN");
-    expect(b!.salaryRaw).toBe("INR 1200000 - 1800000");
-    expect(c!.salaryRaw).toBeNull();
+    expect(b!.salaryRaw).toBe("INR 100000 - 150000 per month");
+    expect(normalizePosting(b!).salary).toMatchObject({ min: 1_200_000, max: 1_800_000, currency: "INR", period: "month" });
+    expect(c!.salaryRaw).toBe("INR 500 per hour");
+    expect(normalizePosting(c!).salary).toMatchObject({ currency: "INR", period: "hour", confidence: "medium_high" });
+    const [sg] = parseCareerjetResponse(
+      {
+        type: "JOBS",
+        jobs: [
+          {
+            title: "Staff Engineer",
+            company: "Merlion Tech",
+            locations: "Singapore",
+            salary_currency_code: "SGD",
+            salary_min: 10000,
+            salary_max: 14000,
+            salary_type: "M",
+            url: "https://jobviewtrack.com/v2/sg1",
+          },
+        ],
+      },
+      "en_SG",
+    );
+    expect(sg!.salaryRaw).toBe("SGD 10000 - 14000 per month");
     const loc = parseLocation(b!.locationRaw, b!.jdText);
     expect(loc.mode).toBe("remote");
     expect(loc.remoteGeo).toBe("india_ok");
@@ -259,7 +280,7 @@ describe("JSearch", () => {
     expect(v2.map((r) => r.atsJobId)).toEqual(v1.map((r) => r.atsJobId));
   });
 
-  it("prefers the employer's ATS link, keeps remote geo, annualises pay, reads experience", () => {
+  it("prefers the employer's ATS link, keeps remote geo, preserves stated period/currency, reads experience", () => {
     const [a, b] = parseJSearchResponse({ data: JSEARCH_JOBS });
     expect(a).toMatchObject({
       source: "jsearch",
@@ -269,9 +290,25 @@ describe("JSearch", () => {
       applyUrl: "https://boards.greenhouse.io/zeta/jobs/987",
       locationRaw: "Remote - Bengaluru, Karnataka, India",
       postedAt: "2026-09-24T00:00:00.000Z",
-      salaryRaw: "INR 1800000 - 2400000",
+      salaryRaw: "INR 150000 - 200000 per month",
       experienceHint: { min: 2, max: null },
     });
+    expect(normalizePosting(a!).salary).toMatchObject({ min: 1_800_000, max: 2_400_000, currency: "INR", period: "month" });
+    const [ca] = parseJSearchResponse({
+      data: [
+        {
+          job_id: "ca-1",
+          job_title: "Contract Dev",
+          employer_name: "North Co",
+          job_country: "CA",
+          job_min_salary: 80,
+          job_max_salary: 100,
+          job_salary_currency: "CAD",
+          job_salary_period: "HOUR",
+        },
+      ],
+    });
+    expect(ca!.salaryRaw).toBe("CAD 80 - 100 per hour");
     const loc = parseLocation(a!.locationRaw, a!.jdText);
     expect(loc.remoteGeo).toBe("india_ok");
     expect(b!.locationRaw).toBe("Pune, Maharashtra, India");

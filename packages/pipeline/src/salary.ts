@@ -2,9 +2,11 @@ import type { Company, CompanyCompBenchmark, Posting, SalaryEstimate } from "@jo
 import {
   LevelBandOrder,
   MARKET_CURRENCY,
+  MARKET_LABEL,
   MID_LEVEL,
   calibrateSalaryScores,
   calibrationKey,
+  companyPayTierOf,
   compSampleOf,
   estimateSalary,
   estimateTargetOf,
@@ -23,6 +25,7 @@ import {
 import {
   ADZUNA_MARKET,
   LEVELS_MARKET_SLUG,
+  LEVELS_ROLE_SLUG,
   adzunaQuery,
   familyMedianFor,
   fetchAdzunaSalary,
@@ -31,6 +34,7 @@ import {
   type LevelsComp,
   type LevelsCompanyMarket,
   type LevelsMarketLevel,
+  type LevelsRoleSlug,
 } from "@jobflow/adapters";
 import type { Repository, SalaryCacheEntry } from "@jobflow/db";
 
@@ -48,7 +52,7 @@ import type { Repository, SalaryCacheEntry } from "@jobflow/db";
  *                             score means the same accuracy in every market.
  */
 
-const ENG = new Set(["backend", "platform", "infra_devops", "sre", "fullstack", "frontend", "mobile", "data_ml"]);
+const ENG = new Set(["backend", "platform", "infra_devops", "sre", "fullstack", "frontend", "mobile", "data_ml", "data_analytics"]);
 
 /**
  * levels.fyi reports TOTAL comp (base + stock + bonus); postings state base (US pay-
@@ -57,6 +61,8 @@ const ENG = new Set(["backend", "platform", "infra_devops", "sre", "fullstack", 
  */
 const LEVELS_TC_TO_POSTED: Partial<Record<SalaryMarket, number>> = { US: 0.78, IN: 0.85 };
 const LEVELS_TC_TO_POSTED_DEFAULT = 0.85;
+/** Global remote roles typically pay ~78% of US posted pay when location-adjusted. */
+const REMOTE_VS_US_POSTED = 0.78;
 
 const LEVELS_TTL_DAYS = 14;
 const ADZUNA_TTL_DAYS = 14;
@@ -107,18 +113,22 @@ export async function loadSalaryEstimator(
 ): Promise<SalaryEstimator> {
   const now = opts.now ?? new Date();
   const active = opts.postings ?? (await repo.listActivePostings());
-  const comps = active.map(compSampleOf).filter((c): c is NonNullable<typeof c> => c != null);
   const companies = new Map((await repo.listCompanies()).map((c) => [c.id, c]));
-  const targets = active.map(estimateTargetOf).filter((t): t is EstimateTarget => t != null);
+  const tierOf = (companyId: string) => {
+    const co = companies.get(companyId);
+    return companyPayTierOf(co?.tags, co?.fundingStage);
+  };
+  const comps = active.map((p) => compSampleOf(p, tierOf(p.companyId))).filter((c): c is NonNullable<typeof c> => c != null);
+  const targets = active.map((p) => estimateTargetOf(p, tierOf(p.companyId))).filter((t): t is EstimateTarget => t != null);
   const cache = await loadBenchmarkCache(repo, targets);
   const calibration = opts.calibrated === false ? new Map<string, MarketCalibration>() : await loadCalibration(repo);
 
   return (p, o = {}) => {
-    const t = estimateTargetOf(p);
+    const t = estimateTargetOf(p, tierOf(p.companyId));
     if (!t) return null;
     const own = !o.withoutEmployerEvidence;
     const pool = own ? comps : comps.filter((c) => c.companyId !== p.companyId);
-    const benchmarks = [...(own ? companyBenchmarks(companies.get(p.companyId), t) : []), ...marketBenchmarks(t, cache)];
+    const benchmarks = [...(own ? companyBenchmarks(companies.get(p.companyId), t, cache) : []), ...marketBenchmarks(t, cache)];
     return estimateSalary(t, pool, benchmarks, now, calibration.get(calibrationKey(t.market, salaryRoleFamily(t.archetype))));
   };
 }
@@ -171,8 +181,8 @@ function levelsPageFor(level: number): { page: LevelsMarketLevel; level: number 
   return { page: "all", level: null }; // the all-levels median sits around mid
 }
 
-function levelsKey(market: string, page: LevelsMarketLevel): string {
-  return `lvm:v1:${market}:${page}`;
+function levelsKey(market: string, page: LevelsMarketLevel, role: LevelsRoleSlug = "software-engineer"): string {
+  return role === "software-engineer" ? `lvm:v1:${market}:${page}` : `lvm:v2:${market}:${role}:${page}`;
 }
 /** the level WORD is what varies the Adzuna query — mid has none, so it pools all levels */
 function adzunaKey(market: string, archetype: string, level: number): string {
@@ -181,11 +191,23 @@ function adzunaKey(market: string, archetype: string, level: number): string {
 
 async function loadBenchmarkCache(repo: Repository, targets: EstimateTarget[]): Promise<Map<string, SalaryCacheEntry>> {
   const keys = new Set<string>();
+  let needUsAll = false;
   for (const t of targets) {
     if (!ENG.has(t.archetype)) continue;
-    if (LEVELS_MARKET_SLUG[t.market]) keys.add(levelsKey(t.market, levelsPageFor(t.level).page));
+    const page = levelsPageFor(t.level).page;
+    const role = LEVELS_ROLE_SLUG[t.archetype] ?? "software-engineer";
+    if (LEVELS_MARKET_SLUG[t.market]) {
+      keys.add(levelsKey(t.market, page, "software-engineer"));
+      if (role !== "software-engineer") keys.add(levelsKey(t.market, page, role));
+      if (t.market !== "US") needUsAll = true;
+    } else if (t.market === "REMOTE") {
+      // global remote roles fall back to US levels.fyi adjusted for remote geo
+      keys.add(levelsKey("US", page, "software-engineer"));
+      if (role !== "software-engineer") keys.add(levelsKey("US", page, role));
+    }
     if (ADZUNA_MARKET[t.market]) keys.add(adzunaKey(t.market, t.archetype, t.level));
   }
+  if (needUsAll) keys.add(levelsKey("US", "all", "software-engineer"));
   const out = new Map<string, SalaryCacheEntry>();
   for (const k of keys) {
     const e = await repo.getSalaryCache(k);
@@ -195,24 +217,46 @@ async function loadBenchmarkCache(repo: Repository, targets: EstimateTarget[]): 
 }
 
 function marketBenchmarks(t: EstimateTarget, cache: Map<string, SalaryCacheEntry>): SalaryBenchmark[] {
-  if (!ENG.has(t.archetype)) return []; // both benchmarks are software-engineering figures
+  if (!ENG.has(t.archetype)) return [];
   const out: SalaryBenchmark[] = [];
 
   const lp = levelsPageFor(t.level);
-  const lv = cache.get(levelsKey(t.market, lp.page));
-  if (lv?.estMedian != null) {
-    out.push({
-      source: "levelsfyi",
-      scope: "market",
-      currency: lv.currency,
-      median: lv.estMedian,
-      lo: lv.estMin,
-      hi: lv.estMax,
-      level: lp.level,
-      reliability: 0.4,
-      toPosted: LEVELS_TC_TO_POSTED[t.market] ?? LEVELS_TC_TO_POSTED_DEFAULT,
-      detail: `levels.fyi ${lp.page === "all" ? "all-levels" : lp.page} median${lv.sampleCount ? ` (${lv.sampleCount.toLocaleString("en-US")} reports)` : ""}, total comp scaled to posted pay`,
-    });
+  const role = LEVELS_ROLE_SLUG[t.archetype] ?? "software-engineer";
+  if (t.market === "REMOTE") {
+    const usLv = cache.get(levelsKey("US", lp.page, role)) ?? cache.get(levelsKey("US", lp.page, "software-engineer"));
+    if (usLv?.estMedian != null) {
+      out.push({
+        source: "levelsfyi_remote",
+        scope: "market",
+        currency: "USD",
+        median: usLv.estMedian,
+        lo: usLv.estMin,
+        hi: usLv.estMax,
+        level: lp.level,
+        reliability: 0.32,
+        toPosted: (LEVELS_TC_TO_POSTED.US ?? 0.78) * REMOTE_VS_US_POSTED,
+        detail: `levels.fyi US ${lp.page === "all" ? "all-levels" : lp.page} median adjusted for global remote`,
+      });
+    }
+  } else {
+    const specLv = role !== "software-engineer" ? cache.get(levelsKey(t.market, lp.page, role)) : undefined;
+    const lv = specLv ?? cache.get(levelsKey(t.market, lp.page, "software-engineer"));
+    if (lv?.estMedian != null) {
+      const roleLabel = specLv ? ` (${role.replace(/-/g, " ")})` : "";
+      const reliability = (lv.sampleCount ?? 0) >= 500 ? 0.48 : 0.4;
+      out.push({
+        source: "levelsfyi",
+        scope: "market",
+        currency: lv.currency,
+        median: lv.estMedian,
+        lo: lv.estMin,
+        hi: lv.estMax,
+        level: lp.level,
+        reliability,
+        toPosted: LEVELS_TC_TO_POSTED[t.market] ?? LEVELS_TC_TO_POSTED_DEFAULT,
+        detail: `levels.fyi${roleLabel} ${lp.page === "all" ? "all-levels" : lp.page} median${lv.sampleCount ? ` (${lv.sampleCount.toLocaleString("en-US")} reports)` : ""}, total comp scaled to posted pay`,
+      });
+    }
   }
 
   const az = cache.get(adzunaKey(t.market, t.archetype, t.level));
@@ -234,13 +278,19 @@ function marketBenchmarks(t: EstimateTarget, cache: Map<string, SalaryCacheEntry
   return out;
 }
 
-/** The employer's own pay: AmbitionBox CTC by designation (India), levels.fyi company (US). */
-function companyBenchmarks(company: Company | undefined, t: EstimateTarget): SalaryBenchmark[] {
+/** The employer's own pay: AmbitionBox CTC by designation (India), levels.fyi company ladders & US pay tier. */
+function companyBenchmarks(
+  company: Company | undefined,
+  t: EstimateTarget,
+  cache: Map<string, SalaryCacheEntry>,
+): SalaryBenchmark[] {
   if (!company || !ENG.has(t.archetype)) return [];
   const out: SalaryBenchmark[] = [];
+  let hasLocalLadder = false;
 
   for (const b of company.compBenchmarks ?? []) {
     if (b.market !== t.market || !b.roles.length) continue;
+    hasLocalLadder = true;
     // the designation nearest the target's level; an unlevelled "Software Engineer" is
     // the base rung (≈ mid), trusted a little less
     const scored = b.roles.map((r) => {
@@ -285,6 +335,35 @@ function companyBenchmarks(company: Company | undefined, t: EstimateTarget): Sal
         reliability: 0.3,
         toPosted: LEVELS_TC_TO_POSTED.US,
         detail: `levels.fyi ${company.name} median (all levels, total comp scaled to posted pay)`,
+      });
+    }
+  } else if (
+    !hasLocalLadder &&
+    t.market !== "US" &&
+    t.market !== "REMOTE" &&
+    company.compSource === "levelsfyi" &&
+    company.compMedian != null &&
+    company.compMedian > 0
+  ) {
+    // Cross-market employer pay tier: if a global employer's US levels.fyi page shows it pays
+    // e.g. 1.5× the US market median and its local levels.fyi ladder wasn't available, apply
+    // that clamped premium ratio to the local market's levels.fyi benchmark at modest trust.
+    const usAll = cache.get(levelsKey("US", "all", "software-engineer"));
+    const lp = levelsPageFor(t.level);
+    const localLv = cache.get(levelsKey(t.market, lp.page, "software-engineer"));
+    if (usAll?.estMedian && localLv?.estMedian && usAll.estMedian > 0) {
+      const ratio = Math.max(0.7, Math.min(1.85, company.compMedian / usAll.estMedian));
+      out.push({
+        source: "levelsfyi_tier",
+        scope: "company",
+        currency: localLv.currency,
+        median: localLv.estMedian * ratio,
+        lo: localLv.estMin != null ? localLv.estMin * ratio : null,
+        hi: localLv.estMax != null ? localLv.estMax * ratio : null,
+        level: lp.level,
+        reliability: 0.36,
+        toPosted: LEVELS_TC_TO_POSTED[t.market] ?? LEVELS_TC_TO_POSTED_DEFAULT,
+        detail: `levels.fyi ${company.name} US pay tier (${ratio.toFixed(2)}× US market) applied to ${MARKET_LABEL[t.market]} benchmark`,
       });
     }
   }
@@ -345,26 +424,37 @@ export async function refreshSalaryBenchmarks(
 ): Promise<BenchmarkStats> {
   const stats: BenchmarkStats = { levelsFetched: 0, adzunaFetched: 0, adzunaEnabled: hasAdzunaKeys() };
   const active = await repo.listActivePostings();
-  const targets = active.filter((p) => !hasStatedSalary(p)).map(estimateTargetOf).filter((t): t is EstimateTarget => !!t && ENG.has(t.archetype));
+  const targets = active.filter((p) => !hasStatedSalary(p)).map((p) => estimateTargetOf(p)).filter((t): t is EstimateTarget => !!t && ENG.has(t.archetype));
 
   const markets = new Set(targets.map((t) => t.market).filter((m) => LEVELS_MARKET_SLUG[m]));
-  for (const market of markets) {
-    for (const page of ["all", "entry-level", "senior"] as const) {
-      const key = levelsKey(market, page);
-      if (await repo.getSalaryCache(key)) continue;
-      const lv = await fetchLevelsMarket(market, page);
-      await repo.putSalaryCache({
-        key, roleArchetype: "software_engineer", location: market,
-        estMin: lv?.p25 ?? null, estMax: lv?.p75 ?? null, estMedian: lv?.median ?? null, sampleCount: lv?.sampleCount ?? null,
-        currency: lv?.currency ?? "", source: "levelsfyi", confidence: "medium",
-        ttlDays: lv ? LEVELS_TTL_DAYS : MISS_TTL_DAYS,
-      });
-      if (lv) stats.levelsFetched++;
+  // REMOTE fallback and cross-market company pay tiers both read US levels.fyi benchmarks
+  if (targets.some((t) => t.market === "REMOTE") || markets.size > 0) markets.add("US");
+  const rolesByMarket = new Map<string, Set<LevelsRoleSlug>>();
+  for (const m of markets) rolesByMarket.set(m, new Set<LevelsRoleSlug>(["software-engineer"]));
+  for (const t of targets) {
+    const m = t.market === "REMOTE" ? "US" : t.market;
+    const role = LEVELS_ROLE_SLUG[t.archetype];
+    if (role && rolesByMarket.has(m)) rolesByMarket.get(m)!.add(role);
+  }
+  for (const [market, roles] of rolesByMarket) {
+    for (const role of roles) {
+      for (const page of ["all", "entry-level", "senior"] as const) {
+        const key = levelsKey(market, page, role);
+        if (await repo.getSalaryCache(key)) continue;
+        const lv = await fetchLevelsMarket(market, page, role);
+        await repo.putSalaryCache({
+          key, roleArchetype: role.replace(/-/g, "_"), location: market,
+          estMin: lv?.p25 ?? null, estMax: lv?.p75 ?? null, estMedian: lv?.median ?? null, sampleCount: lv?.sampleCount ?? null,
+          currency: lv?.currency ?? "", source: "levelsfyi", confidence: "medium",
+          ttlDays: lv ? LEVELS_TTL_DAYS : MISS_TTL_DAYS,
+        });
+        if (lv) stats.levelsFetched++;
+      }
     }
   }
 
   if (stats.adzunaEnabled) {
-    const wanted = (opts.postings ?? []).filter((p) => !hasStatedSalary(p)).map(estimateTargetOf);
+    const wanted = (opts.postings ?? []).filter((p) => !hasStatedSalary(p)).map((p) => estimateTargetOf(p));
     const seen = new Set<string>();
     for (const t of wanted) {
       if (!t || !ENG.has(t.archetype) || !ADZUNA_MARKET[t.market]) continue;
@@ -387,9 +477,11 @@ export async function refreshSalaryBenchmarks(
 
 // ── backfill: re-parse stated salaries with the current extractor ────────────────────
 
-/** Sources whose adapter sends a salary FIELD that may not appear in the JD text. */
+/** Legacy sources that sent a salary FIELD before `salaryRaw` was stored (so null-salaryRaw rows are capped, not dropped). */
 const SALARY_FIELD_SOURCES = new Set([
-  "lever", "ashby", "himalayas", "cutshort", "wellfound", "remotive", "adzuna", "careerjet", "jsearch", "reddit", "darwinbox",
+  "lever", "ashby", "bamboohr", "breezy", "personio", "recruitee",
+  "himalayas", "remoteok", "jobicy", "remotive", "adzuna", "careerjet", "jsearch",
+  "cutshort", "wellfound", "reddit", "naukri", "peerlist", "darwinbox", "json_feed",
 ]);
 
 export interface ReparseStats {

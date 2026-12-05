@@ -1,4 +1,5 @@
 import type { RawPosting } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { DETAIL_CAP, pickForDetail, htmlToText, httpJson, mapPool, type FetchTarget, type SourceAdapter } from "../types.js";
 
 /**
@@ -13,7 +14,7 @@ import { DETAIL_CAP, pickForDetail, htmlToText, httpJson, mapPool, type FetchTar
  * recruiter-editable; list format is MM/dd/yyyy, detail ISO.
  */
 
-interface ZohoJob {
+export interface ZohoJob {
   id: string;
   Posting_Title?: string;
   Job_Opening_Name?: string;
@@ -27,6 +28,11 @@ interface ZohoJob {
   Work_Experience?: string | null;
   Work_Experience_Min?: number | string | null;
   Work_Experience_Max?: number | string | null;
+  Salary?: string | number | null;
+  Min_Salary?: number | string | null;
+  Max_Salary?: number | string | null;
+  Currency?: string | null;
+  Salary_Currency?: string | null;
   $url?: string;
 }
 interface ZohoList {
@@ -75,7 +81,7 @@ export class ZohoRecruitAdapter implements SourceAdapter {
         jdHtml: details.has(l.id) ? j.Job_Description ?? null : null,
         locationRaw: `${j.Remote_Job ? "Remote - " : ""}${place}` || null,
         applyUrl: j.$url ?? `https://${host}/jobs/Careers/${j.id}`,
-        salaryRaw: null,
+        salaryRaw: zohoSalary(j),
         postedAt: zohoDate(j.Date_Opened),
         experienceHint: zohoExperience(j.Work_Experience_Min, j.Work_Experience_Max),
         fetchedAt: new Date(),
@@ -83,6 +89,26 @@ export class ZohoRecruitAdapter implements SourceAdapter {
       } satisfies RawPosting;
     });
   }
+}
+
+const UNDISCLOSED = /^(?:as per industry(?:\s+standards)?|not disclosed|best in industry|competitive|negotiable|confidential|n\/a|na|tbd|open|unspecified|0(?:\s*-\s*0)?)$/i;
+
+/** Extract Zoho Recruit's structured Min_Salary/Max_Salary or Salary text (skipping placeholders). */
+export function zohoSalary(j: Pick<ZohoJob, "Salary" | "Min_Salary" | "Max_Salary" | "Currency" | "Salary_Currency">): string | null {
+  const cur = j.Currency?.trim() || j.Salary_Currency?.trim() || null;
+  const lo = parseNum(j.Min_Salary);
+  const hi = parseNum(j.Max_Salary);
+  const ranged = formatRangeRaw(lo, hi, cur);
+  if (ranged) return ranged;
+  if (typeof j.Salary === "number") return formatRangeRaw(j.Salary, null, cur);
+  if (typeof j.Salary === "string") {
+    const s = j.Salary.trim();
+    if (!s || UNDISCLOSED.test(s) || !/\d/.test(s)) return null;
+    const asN = parseNum(s);
+    if (asN != null) return formatRangeRaw(asN, null, cur);
+    return s;
+  }
+  return null;
 }
 
 /** "08/05/2026" (MM/dd/yyyy, list) or "2026-08-05" (detail) → ISO. */

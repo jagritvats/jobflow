@@ -1,4 +1,5 @@
 import type { RawPosting, SearchQuery } from "@jobflow/core";
+import { formatRangeRaw, parseNum } from "../salary-raw.js";
 import { cleanTitle, htmlToText, httpJson, type FetchTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { queryTerms, slugifyTerm } from "../search.js";
 
@@ -66,8 +67,8 @@ export function parseRemoteOk(rows: RemoteOkJob[], query?: string): RawPosting[]
     seen.add(id);
     const hay = `${j.position} ${(j.tags ?? []).join(" ")}`.toLowerCase();
     if (words.length && !words.every((w) => hay.includes(w))) continue;
-    const lo = Number(j.salary_min);
-    const hi = Number(j.salary_max);
+    const lo = parseNum(j.salary_min);
+    const hi = parseNum(j.salary_max);
     const t = j.date ? Date.parse(j.date) : Number(j.epoch) * 1000;
     out.push({
       source: "remoteok",
@@ -83,7 +84,7 @@ export function parseRemoteOk(rows: RemoteOkJob[], query?: string): RawPosting[]
       // ToS: link back to the Remote OK listing
       applyUrl: j.url ?? (j.slug ? `https://remoteok.com/remote-jobs/${j.slug}` : null),
       // Remote OK asks the poster for a yearly USD range
-      salaryRaw: lo > 0 && hi > 0 ? `USD ${lo} - ${hi} per year` : lo > 0 ? `USD ${lo} per year` : null,
+      salaryRaw: formatRangeRaw(lo, hi, "USD", "per year"),
       postedAt: Number.isFinite(t) && t > 0 ? new Date(t).toISOString() : null,
       fetchedAt: new Date(),
       raw: { id, slug: j.slug, tags: j.tags, attribution: "Remote OK" } as Record<string, unknown>,

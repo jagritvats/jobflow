@@ -57,6 +57,28 @@ export const DEFAULT_DISCOVERY_FEEDS: DiscoveryFeed[] = [
     source: "jsearch", // PAID: each target is called at most once per JSEARCH_MIN_HOURS (default 24h)
     targets: [{ query: "backend developer", location: "India", limit: 50, params: { country: "in", datePosted: "week" } }],
   },
+  // VC portfolio & startup job boards: direct startup listings + ATS link harvesting
+  {
+    source: "consider", // Peak XV (Sequoia India/SEA), Sequoia, Lightspeed, Bessemer
+    targets: [
+      { limit: 80, params: { host: "careers.peakxv.com", label: "Peak XV", location: "India", jobFunctions: "Engineering" } },
+      { limit: 60, params: { host: "jobs.sequoiacap.com", label: "Sequoia", location: "India", jobFunctions: "Engineering" } },
+      { limit: 60, params: { host: "jobs.lsvp.com", label: "Lightspeed", location: "India", jobFunctions: "Engineering" } },
+      { limit: 60, params: { host: "jobs.bvp.com", label: "Bessemer", location: "India", jobFunctions: "Engineering" } },
+    ],
+  },
+  {
+    source: "getro", // Accel, General Catalyst, Insight Partners — India software engineering
+    targets: [
+      { limit: 80, params: { host: "jobs.accel.com", label: "Accel", location: "India", jobFunctions: "Software Engineering" } },
+      { limit: 60, params: { host: "jobs.generalcatalyst.com", label: "General Catalyst", location: "India", jobFunctions: "Software Engineering" } },
+      { limit: 50, params: { host: "jobs.insightpartners.com", label: "Insight Partners", location: "India", jobFunctions: "Software Engineering" } },
+    ],
+  },
+  {
+    source: "yc", // Y Combinator startups hiring engineers in India
+    targets: [{ limit: 50, params: { role: "software-engineer", location: "india" } }],
+  },
 ];
 
 /**
@@ -78,7 +100,7 @@ const withIds = (feeds: DiscoveryFeed[], prefix: string): PresetFeed[] => feeds.
 export const INDIA_PRESET: DiscoveryPreset = {
   id: "india",
   label: "India",
-  description: "Indian tech boards (Hirist, Cutshort, TimesJobs, Instahyre, Wellfound), India-eligible remote roles, India engineering centres of global employers, and community channels.",
+  description: "Indian tech boards (Hirist, Cutshort, TimesJobs, Instahyre, Wellfound), VC portfolio boards (Peak XV, Accel, Sequoia, Lightspeed, Bessemer, YC), India-eligible remote roles, India engineering centres of global employers, and community channels.",
   markets: ["IN"],
   feeds: withIds(DEFAULT_DISCOVERY_FEEDS, "india"),
   seedCompanies: SEED_COMPANIES,

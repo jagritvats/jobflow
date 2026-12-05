@@ -89,6 +89,8 @@ export const SourceKind = z.enum([
   "instahyre",
   "wellfound",
   "reddit",
+  "getro",
+  "consider",
   // tier 3 (local agent only)
   "naukri",
   "ambitionbox",

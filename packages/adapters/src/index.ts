@@ -24,9 +24,9 @@ export {
   type TextFetcher,
 } from "./feeds/rss.js";
 export { JsonFeedAdapter, parseJsonFeed, getPath } from "./feeds/jsonfeed.js";
-export { GreenhouseAdapter, greenhouseLocation } from "./ats/greenhouse.js";
-export { LeverAdapter } from "./ats/lever.js";
-export { AshbyAdapter } from "./ats/ashby.js";
+export { GreenhouseAdapter, greenhouseLocation, greenhouseSalary, type GhPayRange } from "./ats/greenhouse.js";
+export { LeverAdapter, leverSalary, type LeverSalaryRange } from "./ats/lever.js";
+export { AshbyAdapter, ashbySalary, type AshbyCompensation, type AshbyCompComponent } from "./ats/ashby.js";
 export { WorkableAdapter, parseWorkableJobs, workablePosted } from "./ats/workable.js";
 export { SmartRecruitersAdapter } from "./ats/smartrecruiters.js";
 export { RecruiteeAdapter, parseRecruiteeOffers, recruiteeDate } from "./ats/recruitee.js";
@@ -40,19 +40,19 @@ export { WorkdayAdapter, findCountryFacet, findCountrySites, relativePosted, par
 export { EightfoldAdapter, parseEightfoldSlug } from "./ats/eightfold.js";
 export { AmazonJobsAdapter } from "./ats/amazon.js";
 export { OracleHcmAdapter } from "./ats/oracle.js";
-export { RipplingAdapter } from "./ats/rippling.js";
+export { RipplingAdapter, ripplingSalary, type RpPayRangeDetail } from "./ats/rippling.js";
 export { JobviteAdapter, parseJobviteXml } from "./ats/jobvite.js";
 export { AtlassianAdapter } from "./ats/atlassian.js";
 export { JibeAdapter, parseJibeJobs } from "./ats/jibe.js";
 export { TalentBrewAdapter, parseTalentBrewResults, jobPostingLd } from "./ats/talentbrew.js";
 export { KekaAdapter } from "./ats/keka.js";
-export { ZohoRecruitAdapter } from "./ats/zoho.js";
+export { ZohoRecruitAdapter, zohoSalary, type ZohoJob } from "./ats/zoho.js";
 export { FreshteamAdapter } from "./ats/freshteam.js";
 export { KulaAdapter } from "./ats/kula.js";
 export { HimalayasAdapter, resetHimalayasPause } from "./aggregators/himalayas.js";
 export { HiristAdapter } from "./india/hirist.js";
 export { CutshortAdapter, parseCutshortPage, CUTSHORT_CITY_SLUGS } from "./india/cutshort.js";
-export { TimesJobsAdapter } from "./india/timesjobs.js";
+export { TimesJobsAdapter, timesJobsSalary } from "./india/timesjobs.js";
 export { InstahyreAdapter } from "./india/instahyre.js";
 export { WellfoundAdapter, parseWellfoundPage } from "./india/wellfound.js";
 export { RedditHiringAdapter, findMegathread, parseHiringThread } from "./india/reddit.js";
@@ -62,22 +62,54 @@ export { AdzunaSearchAdapter, parseAdzunaResults } from "./aggregators/adzuna.js
 export { CareerjetAdapter, hasCareerjetKey, parseCareerjetResponse, CAREERJET_LOCALES } from "./aggregators/careerjet.js";
 export { JSearchAdapter, hasJSearchKey, parseJSearchResponse } from "./aggregators/jsearch.js";
 export { HnWhoIsHiringAdapter, isSeekerPost } from "./hn/whoishiring.js";
+export {
+  GetroAdapter,
+  extractGetroCollection,
+  parseGetroJobs,
+  getroSalary,
+  clearGetroCache,
+  type GetroJob,
+  type GetroOrganization,
+} from "./vc/getro.js";
+export {
+  ConsiderAdapter,
+  parseConsiderBootstrap,
+  parseConsiderJobs,
+  considerSalary,
+  clearConsiderCache,
+  type ConsiderJob,
+  type ConsiderSalary,
+  type ConsiderBootstrap,
+} from "./vc/consider.js";
+export {
+  YcJobsAdapter,
+  extractYcDataPage,
+  parseYcJobPostings,
+  parseYcRelativeDate,
+  ycDirectoryUrl,
+  type YcJobPosting,
+} from "./vc/yc.js";
+// Shared structured salary formatting & schema.org JSON-LD baseSalary extraction.
+export { formatRangeRaw, extractLdSalary, periodLabel, parseNum } from "./salary-raw.js";
 // Tier-1 enrichment (§11.4) — comp cascade, cloud-safe.
 export {
   fetchLevelsComp,
   parseLevelsMarkdown,
   familyMedianFor,
   slugFromName,
+  slugCandidates,
   fetchLevelsMarket,
   parseLevelsMarketMarkdown,
   fetchLevelsCompanyMarket,
   parseLevelsCompanyMarketMarkdown,
   LEVELS_MARKET_SLUG,
+  LEVELS_ROLE_SLUG,
   LEVELS_ATTRIBUTION,
   type LevelsComp,
   type LevelsMarketComp,
   type LevelsCompanyMarket,
   type LevelsMarketLevel,
+  type LevelsRoleSlug,
 } from "./enrich/levelsfyi.js";
 export {
   fetchAdzunaSalary,

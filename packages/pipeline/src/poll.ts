@@ -5,7 +5,7 @@ import { ingestCompany, ingestFromAdapter } from "./ingest.js";
 import { DEFAULT_CONCURRENCY, discoverCompanies, mapPoolKeyed, resolveDiscoveredCompanies, type SeedCompany } from "./discover.js";
 import { harvestLinks } from "./harvest.js";
 import { localEmbedder, type Embedder } from "./embedder.js";
-import { estimatePostingSalaries, reparseSalariesIfStale } from "./salary.js";
+import { ensureSalaryCalibration, estimatePostingSalaries, refreshSalaryBenchmarks, reparseSalariesIfStale } from "./salary.js";
 import { fxRefreshEnabled, loadFxRates, refreshFxRates } from "./fx.js";
 import { renormalizeIfStale, renormalizeSummary, type RenormalizeRun } from "./renormalize.js";
 import { resolveDiscoveryPlan, type CustomSourceTarget, type DiscoveryPlan, type SearchTarget } from "./discovery.js";
@@ -201,11 +201,14 @@ export async function pollAll(repo: Repository, opts: PollOptions = {}): Promise
     emit({ type: "error", source: "re-reading pay", message: (e as Error).message });
   }
   emit({ type: "phase", phase: "reparse", state: reparsed ? "done" : "skipped" });
-  // offline + cheap: re-price every posting that states no pay against the refreshed
-  // corpus, so estimates track new comparables without waiting for an enrich run (§11.4).
-  // Never fails the poll.
+  // keep cached market benchmarks (14d TTL) + offline confidence calibration (7d TTL) warm
+  // on local/web syncs too, then re-price postings that state no pay (§11.4). Never fails the poll.
   emit({ type: "phase", phase: "process", state: "start" });
   try {
+    if (opts.refreshFx !== false) {
+      await refreshSalaryBenchmarks(repo).catch(() => {});
+    }
+    await ensureSalaryCalibration(repo).catch(() => {});
     stats.salaryEstimated = (await estimatePostingSalaries(repo)).estimated;
   } catch (e) {
     stats.errors.push(`salary estimate: ${(e as Error).message}`);
@@ -378,13 +381,37 @@ async function pollSources(repo: Repository, opts: PollOptions, emit: PollListen
     let n = 0;
     let created = 0;
     let firstError: string | null = null;
+    const harvestFeed = HARVEST_FEED_SOURCES.has(feed.source);
+    const atsLinks = new Set<string>();
     for (const target of feed.targets) {
       if (signal?.aborted) break;
-      const r = await ingestFromAdapter(repo, adapter, target, { embedder });
+      const r = await ingestFromAdapter(repo, adapter, target, {
+        embedder,
+        ...(harvestFeed
+          ? {
+              onRaws: (raws) => {
+                for (const link of atsLinksFromRaws(raws)) {
+                  if (atsLinks.size < MAX_HARVEST_PER_VC_FEED) atsLinks.add(link);
+                }
+              },
+            }
+          : {}),
+      });
       n += r.fetched;
       created += r.created ?? 0;
       stats.errors.push(...r.errors);
       firstError ??= r.errors[0] ?? null;
+    }
+    if (atsLinks.size && !signal?.aborted) {
+      const h = await harvestLinks(
+        repo,
+        [...atsLinks].map((text) => ({ text, postedAt: null })),
+        { origin: `feed:${feed.source}` },
+      ).catch(() => null);
+      if (h?.boards.length) {
+        stats.resolved.push(...h.boards);
+        emit({ type: "resolved", count: h.boards.length });
+      }
     }
     stats.feeds[feed.source] = (stats.feeds[feed.source] ?? 0) + n;
     stats.fetched += n;
@@ -692,6 +719,10 @@ export async function runSearchTargets(
 
 /** ATS links harvested from one custom feed per run (one detector probe each). */
 const MAX_HARVEST_PER_FEED = 10;
+
+/** VC portfolio feeds whose outbound applyUrls feed startup ATS board discovery. */
+const HARVEST_FEED_SOURCES: ReadonlySet<SourceKind> = new Set(["consider", "getro", "yc"]);
+const MAX_HARVEST_PER_VC_FEED = 30;
 
 /**
  * The host a board is served from, for per-host politeness: multi-tenant hosts

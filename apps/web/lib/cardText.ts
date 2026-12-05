@@ -44,8 +44,19 @@ export function payText(c: Pick<FeedCard, "comp">): { text: string; title: strin
   return { text: c.comp.label, title: `Stated in the posting (parse confidence: ${c.comp.confidence}).${fx}${note}`, estimate: false };
 }
 
+const SOURCE_LABELS: Record<string, string> = {
+  yc: "Y Combinator",
+  consider: "VC portfolio",
+  getro: "VC portfolio",
+  hn_whoishiring: "HN Who's Hiring",
+};
+
+export function sourceLabel(source: string): string {
+  return SOURCE_LABELS[source] ?? source.replace(/_/g, " ");
+}
+
 export function sourceText(c: Pick<FeedCard, "atsDirect" | "ats" | "source">): string {
-  return c.atsDirect ? `from the employer's ${c.ats} board` : `via ${c.source.replace(/_/g, " ")}`;
+  return c.atsDirect ? `from the employer's ${c.ats} board` : `via ${sourceLabel(c.source)}`;
 }
 
 export function roleText(archetype: string): string {

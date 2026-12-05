@@ -1,4 +1,5 @@
 import { classifyLink, type RawPosting, type SearchQuery } from "@jobflow/core";
+import { formatRangeRaw, periodLabel } from "../salary-raw.js";
 import { COUNTRY_NAMES, htmlToText, httpJson, type FetchTarget, type SearchCaps, type SearchTargetContext, type SourceAdapter } from "../types.js";
 import { queryCity, queryCountries, queryTerms } from "../search.js";
 
@@ -193,18 +194,14 @@ function pickApplyLink(j: JSearchJob): string | null {
 }
 
 /**
- * Stated pay with an explicit currency only, annualised (YEAR as-is, MONTH ×12). Without a
- * currency an India listing's number could be USD or INR — and a stated salary is parsed
- * with high confidence, which the salary floor may hard-exclude on (invariant #4).
+ * Stated pay with any 3-letter ISO currency code and stated period (`YEAR`/`MONTH`/`WEEK`/`DAY`/`HOUR`).
+ * Without a currency an India listing's number could be USD or INR — dropped. Preserving the
+ * stated period lets core annualise and calibrate confidence (hourly/daily/weekly never hard-exclude).
  */
 function jsearchSalary(j: JSearchJob): string | null {
   const cur = j.job_salary_currency?.trim().toUpperCase();
-  if (!cur || !["INR", "USD", "EUR", "GBP"].includes(cur)) return null;
-  const mult = j.job_salary_period === "YEAR" ? 1 : j.job_salary_period === "MONTH" ? 12 : 0;
-  if (!mult) return null;
-  const min = j.job_min_salary && j.job_min_salary > 0 ? Math.round(j.job_min_salary * mult) : null;
-  const max = j.job_max_salary && j.job_max_salary > 0 ? Math.round(j.job_max_salary * mult) : null;
-  if (min == null && max == null) return null;
-  if (min != null && max != null && max !== min) return `${cur} ${min} - ${max}`;
-  return `${cur} ${min ?? max}`;
+  if (!cur || !/^[A-Z]{3}$/.test(cur)) return null;
+  const period = periodLabel(j.job_salary_period);
+  if (!period) return null;
+  return formatRangeRaw(j.job_min_salary, j.job_max_salary, cur, period);
 }

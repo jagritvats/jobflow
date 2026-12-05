@@ -103,7 +103,7 @@ export function parseRssItems(
       jdHtml: /<[a-z][\s\S]*>/i.test(item.description) ? item.description : null,
       locationRaw: item.location ?? split.location ?? null,
       applyUrl: item.link,
-      salaryRaw: null,
+      salaryRaw: item.salary?.trim() || null,
       postedAt: item.published,
       fetchedAt: new Date(),
       raw: { feedKey: ctx.feedKey, guid, feedUrl: ctx.feedUrl ?? null, categories: item.categories },
