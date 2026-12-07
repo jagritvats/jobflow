@@ -476,7 +476,13 @@ export const Resume = z.object({
 });
 export type Resume = z.infer<typeof Resume>;
 
-export const ResumeAdviceAction = z.enum(["use_as_is", "tailor", "gap"]);
+/**
+ * Honest apply advice, in precedence order (`recommendResume`): `gap` (a must-have no material
+ * shows: tailoring can't fix it) → `tailor` (other material covers what the best résumé
+ * omits) → `close_call` (the runner-up résumé scores within `RESUME_CLOSE_CALL_POINTS`) →
+ * `use_as_is`.
+ */
+export const ResumeAdviceAction = z.enum(["use_as_is", "tailor", "gap", "close_call"]);
 export type ResumeAdviceAction = z.infer<typeof ResumeAdviceAction>;
 
 export const ResumeAdvice = z.object({

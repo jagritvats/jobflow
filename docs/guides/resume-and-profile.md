@@ -10,6 +10,10 @@ four parts:
 | **Skills & level** | your stack, years of experience, level | stack-adjacency, seniority and experience-gap scoring |
 | **Preferences** | home country, markets, remote regions, relocation, salary floor, role types, location weights | location, salary and archetype scoring; the two hard exclusions |
 
+Two optional additions widen this: **several base résumés** (one per track, each job scored
+against all of them — see [Several résumés](several-resumes.md)) and a **knowledge base** of
+long-form notes and wording rules that drafts can draw on (see [Knowledge base](knowledge-base.md)).
+
 ## Importing a résumé
 
 ```bash

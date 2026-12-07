@@ -29,6 +29,17 @@ const PatchBody = z.object({
   rerank: z.boolean().optional(),
 });
 
+/** One base résumé with its full text and LaTeX source (the manager's editor loads these on demand). */
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  const auth = await guard(req);
+  if (auth instanceof Response) return auth;
+  const { id } = await ctx.params;
+  const repo = await getRepo();
+  const resume = await resolveResumeVariant(repo, auth.tenantId, id);
+  if (!resume) return NextResponse.json({ error: "Résumé not found." }, { status: 404 });
+  return NextResponse.json({ resume: summarizeResume(resume), resumeText: resume.resumeText, resumeLatex: resume.resumeLatex });
+}
+
 /** Update a base résumé's metadata/content, or mark it as default. */
 export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const auth = await guard(req);

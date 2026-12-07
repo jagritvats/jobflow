@@ -12,6 +12,9 @@ your first sync and search, and the web app.
 | [Web app tour](guides/web-app-tour.md) | Every page, with screenshots: Jobs (filters, saved-search tabs, the checklist), the Job page, Tailor, Search, Applications, Profile, Sources, Settings, onboarding; light/dark; mobile |
 | [Daily workflow](guides/daily-workflow.md) | The loop end to end in the CLI and the web app: sync → triage → open → tailor → apply → follow up; saved searches; how freshness works |
 | [Your résumé & profile](guides/resume-and-profile.md) | Importing a résumé (and what extraction does and doesn't do), the Evidence Bank, preferences, contact details |
+| [Several résumés](guides/several-resumes.md) | Base résumés per track (backend, ai, platform…): scoring by the best one, the advice (use as is / tailor / gap / close call), `add` / `import-workspace` / default, tailoring from a base, which file gets attached |
+| [Knowledge base](guides/knowledge-base.md) | Long-form notes and wording rules: the import format and front matter, rules vs notes, on/off, preview, how drafts use it and the grounding rule |
+| [Feed size & filters](guides/feed-size-and-filters.md) | How many cards a feed page loads (every posting is still scored), the web filters (résumé, advice, pay, currency, company type…), the CLI and MCP equivalents |
 | [Search & discovery](guides/search-and-discovery.md) | Live search and its flags, saved searches, discovery presets and preset tags, your own sources, JSON feed mapping, freshness |
 | [Applying](guides/apply.md) | Tailoring, the Apply checklist, the form-filler's review gate, tracking, the local agent, the browser extension |
 | [The local agent](guides/local-agent.md) | Optional: pre-fill from the web app, and read logged-in sites (Tier 3) in your own browser; setup and caveats |

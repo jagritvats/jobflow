@@ -60,7 +60,8 @@ export async function resolvePosting(ctx: Ctx, ref: string): Promise<ResolvedPos
 
 async function resolvePrefix(repo: Repository, tenantId: string, prefix: string, extra: string[]): Promise<string> {
   const ids = new Set<string>(extra.filter((x) => x.startsWith(prefix)));
-  for (const p of await repo.listActivePostings()) if (p.id.startsWith(prefix)) ids.add(p.id);
+  // a prefix lookup in the store, not a load of every posting (the cap only bounds the "matches N" count)
+  for (const id of await repo.findPostingIdsByPrefix(prefix, 50)) ids.add(id);
   for (const a of await repo.listApplications(tenantId)) if (a.postingId.startsWith(prefix)) ids.add(a.postingId);
   if (ids.size === 1) return [...ids][0]!;
   if (ids.size === 0) throw notFound(`No posting id starts with "${prefix}".`);

@@ -125,22 +125,24 @@ Errors come back as tool errors with a hint, never as a crash.
 |---|---|---|
 | `jobflow_status` | Setup progress (profile? first sync? saved searches? tracked applications? model?) and the one next step. Call it first. | read-only |
 | `search_jobs` | Searches live job sources (public ATS boards and feeds, Tier 1–2 only) and scores each result against your profile. `query` accepts the CLI's flag syntax (`"backend engineer" --remote --posted 7d --min-salary "40L INR"`), or use the structured fields (`keywords`, `titles`, `remote`, `locations`, `seniority`, `minSalary`, `postedWithinDays`, `mustSkills`, `presets`, `sources`, `limit`, `ingest`). Returns hidden counts per reason and how many results were hard-excluded. Results not yet in your feed are *transient*: `get_job` can read them, and acting on one saves it. | network |
-| `list_jobs` | Your ranked feed: `limit`, `minScore`, `presets` (tags), `savedSearch` (as a view, with hidden counts) and `includeApplied`. Before onboarding it is an unscored browse feed. | read-only |
+| `list_jobs` | Your ranked feed: `limit`, `minScore`, `presets` (tags), `savedSearch` (as a view, with hidden counts), `includeApplied` and `diversify`. Before onboarding it is an unscored browse feed. With several base résumés each job carries `bestResume`: the winner, every résumé's score, and the advice `action` (`use_as_is`, `tailor`, `gap` or `close_call`, with the `runnerUp` when two are within 2 points). | read-only |
 | `get_job` | One role in full, by id or unique prefix: the description (truncated, and flagged when it is), must-haves, the fit breakdown and notes, red flags, pay (stated vs estimate), freshness, tracker status, drafts, and the apply checklist with a fix for each gap. | read-only |
 | `list_saved_searches` | Your saved searches. | read-only |
 | `save_search` | Saves a search, or replaces one by `name`, using the same `query` syntax. It then runs on every sync and becomes a feed view. | writes |
 | `run_saved_search` | Fetches a saved search's sources into your corpus now, then re-ranks. | writes, network |
 | `track_application` | Starts tracking a role or updates it: `status` (saved, drafting, ready, applied, screening, interviewing, offer, rejected, withdrawn, ghosted), `note`, `nextAction` + `due` (YYYY-MM-DD). Only set "applied" when you've sent the application yourself. | writes |
 | `list_applications` | Everything you're tracking, with due follow-ups first. | read-only |
-| `prepare_application` | The apply plan as a **dry run**: the form URL, which of your stored values would go into which field, the résumé file it would attach, saved answers, and what's missing with the fix. Also returns the command **you** run to pre-fill: `jobflow apply <id> --fill`. Nothing is opened, filled or sent. | writes only when it saves a search result |
-| `draft_document` | JobFlow's own grounded generators with your configured model. `kind`: `resume` (3 bullet variants + ATS keyword coverage), `resume_md`, `resume_latex`, `cover_letter`, `why_here`, `interesting_problem`, `about_blurb`, `answer` (+ `question`). Without a model, résumés come back as labelled `builtin` templates, and prose kinds return an error saying a model is needed. | writes, model API |
+| `prepare_application` | The apply plan as a **dry run**: the form URL, which of your stored values would go into which field, the résumé file it would attach (by default the job's winning base résumé), saved answers, and what's missing with the fix. `resume` (a slug from `list_resumes`) picks another base résumé and saves that choice on the application, so `jobflow apply --fill` attaches the same file. When nothing can be attached, `resume.reason` says why. Also returns the command **you** run to pre-fill: `jobflow apply <id> --fill`. Nothing is opened, filled or sent. | writes only when it saves a search result or a `resume` choice |
+| `draft_document` | JobFlow's own grounded generators with your configured model. `kind`: `resume` (3 bullet variants + ATS keyword coverage), `resume_md`, `resume_latex`, `cover_letter`, `why_here`, `interesting_problem`, `about_blurb`, `answer` (+ `question`); `base_resume` (a slug) tailors from a given base résumé. Drafts rest on your base résumé, Evidence Bank, knowledge base and declared skills. Without a model, résumés come back as labelled `builtin` templates, and prose kinds return an error saying a model is needed. | writes, model API |
+| `list_resumes` | Your base résumés: label, slug, category, whether it's the default, whether it has a file the form-filler can attach, skills count, words and page fit. No résumé text (that's in `jobflow://profile`). | read-only |
+| `list_knowledge` | What grounding exists beyond the résumé and Evidence Bank: your [knowledge-base](knowledge-base.md) documents with title, kind (`notes` or `rules`), on/off, tags and size. **No bodies.** With `id` (a job in your corpus), also which rules and note sections a draft for that job would get. | read-only |
 | `sync_sources` | Discovers + polls your discovery plan, expires what's gone, and re-ranks. It is bounded like `jobflow sync`; `full: true` runs the slow sweep. Sends progress notifications (percent done out of 100, with the step, boards `n/N`, jobs fetched/new and time left); cancelling the request cancels the sync cleanly. Reports `status`, `newPostings` and `newMatches` (score 60+). | writes, network |
 
 ### Prompts
 
 | Prompt | Arguments | What it gives the agent |
 |---|---|---|
-| `tailor_application` | `jobId`, `kind` (default `resume_md`), `question` | For when the agent writes **with its own model**: JobFlow's `HONEST_VOICE` rules word for word, your candidate material (base résumé, skills, contact, about), your Evidence Bank, the role's description, must-haves and the scorer's fit notes. The task is to rephrase, reorder and trim your material (never extend it), then list the gaps and the source of each line. |
+| `tailor_application` | `jobId`, `kind` (default `resume_md`), `question`, `base_resume` | For when the agent writes **with its own model**: JobFlow's `HONEST_VOICE` rules word for word, your candidate material (the base résumé, skills, contact, about), your Evidence Bank, the knowledge-base rules and note sections relevant to the role, the role's description, must-haves, the scorer's fit notes and the résumé advice. The task is to rephrase, reorder and trim your material (never extend it; knowledge-base or evidence work may replace a weaker line), then list the gaps and the source of each line. |
 | `triage_jobs` | `count` (default 10), `savedSearch`, `preset` | Your top jobs with their flags, and instructions to explain each fit honestly, recommend which to apply to and why, and stay within what the cards say. |
 
 ### Resources
@@ -165,6 +167,14 @@ With a model configured, the agent calls `draft_document` with `{"id": "…", "k
 It can then write its own version through the `tailor_application` prompt, under the same
 grounding rules, and must list any gaps instead of inventing experience.
 
+**"Which résumé should I send for this one?"**
+The agent calls `get_job` and reads `bestResume`: for example `close_call` between `ai`
+(81) and `backend` (79), so either is a fair pick. It checks `list_resumes` to see which of
+them has a file to attach, and `list_knowledge {"id": "…"}` to see which of your notes a
+draft would draw on. If you choose `backend`, it calls `prepare_application` with
+`{"id": "…", "resume": "backend"}`, which records the choice and shows the file that will be
+attached (or why none can be).
+
 **"Track it and remind me to follow up in a week."**
 The agent calls `track_application` with `{"id": "…", "nextAction": "follow up", "due":
 "2026-12-01"}`. Next time, `jobflow_status` or `list_applications` shows the follow-up as due.
@@ -183,7 +193,8 @@ and stops at the review screen, and you send it yourself.
   mentions submitting outside "never submits" wording.
 - **Writing is grounded.** `draft_document` uses JobFlow's generators (`HONEST_VOICE`, your
   material, nothing invented). The `tailor_application` prompt gives an agent writing with its
-  own model the same rules. Review every line before you use it.
+  own model the same rules. Review every line before you use it. `list_knowledge` returns
+  titles and sizes only, never the text of your notes.
 - **Your data stays local.** The server reads your local store and talks to job boards (and to
   your model provider, if you set one). Your profile and drafts go to whichever model **your
   MCP client** uses, because that is how the agent reads them. Treat `jobflow://profile` as

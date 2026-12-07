@@ -27,3 +27,9 @@ export {
   type WorkspaceConfig,
   type WorkspaceResume,
 } from "./workspace.js";
+export {
+  resolveResumeAttachment,
+  type ResumeAttachment,
+  type ResumeAttachmentInput,
+  type ResumeAttachmentSource,
+} from "./attach.js";

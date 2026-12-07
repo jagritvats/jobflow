@@ -4,7 +4,7 @@ import { findSearch, getFeed, getJob, listTailored, toCards } from "@jobflow/ser
 import type { Ctx } from "../context.js";
 import { notFound, usage } from "../errors.js";
 import { ago } from "../output.js";
-import { compLabel, locationLabel, printCards, renderCard } from "../render/card.js";
+import { adviceText, compLabel, locationLabel, printCards, renderCard } from "../render/card.js";
 import { resolvePosting } from "../refs.js";
 import { presetIds } from "./shared.js";
 import { ResumeAdviceAction, diversifyByCompany, diversifyKey, moreBelow, type SearchQueryInput } from "@jobflow/core";
@@ -19,7 +19,7 @@ export function register(program: Command, ctx: Ctx): void {
     .option("--preset <presets>", "only roles tagged with these discovery presets, e.g. india or us,eu-uk")
     .option("--tag <presets>", "same as --preset")
     .option("--resume <slug>", "only roles where this base résumé won (e.g. ai, backend, startup)")
-    .option("--advice <action>", "only roles with this résumé advice: use_as_is | tailor | gap")
+    .option("--advice <action>", "only roles with this résumé advice: use_as_is | tailor | gap | close_call")
     .option("--format <fmt>", "cards (default) | table")
     .option("--no-diversify", "pure score order (by default no company fills the page: at most 3 per 20 cards, the rest follow)")
     .action(
@@ -156,7 +156,7 @@ export function register(program: Command, ctx: Ctx): void {
               .map(([slug, sc]) => `${slug} ${sc}`);
             kv("résumé", `Best: ${out.bold(br.slug)} · ${br.score}${others.length ? ` (${others.join(", ")})` : ""}`);
             if (br.advice) {
-              kv("advice", br.advice.summary);
+              kv("advice", adviceText(br.advice));
               if (br.advice.addableSkills.length) kv("pull in", out.cyan(br.advice.addableSkills.join(", ")));
               if (br.advice.missingSkills.length) kv("missing", out.yellow(br.advice.missingSkills.join(", ")));
             }

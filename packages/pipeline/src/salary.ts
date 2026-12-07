@@ -133,9 +133,13 @@ export async function loadSalaryEstimator(
   };
 }
 
-export async function estimatePostingSalaries(repo: Repository, opts: { now?: Date } = {}): Promise<EstimateStats> {
+export async function estimatePostingSalaries(
+  repo: Repository,
+  /** `postings`: the active corpus when the caller already loaded it (one load per sync phase) */
+  opts: { now?: Date; postings?: Posting[] } = {},
+): Promise<EstimateStats> {
   const stats: EstimateStats = { considered: 0, estimated: 0, cleared: 0, unchanged: 0, noEvidence: 0, noMarket: 0 };
-  const active = await repo.listActivePostings();
+  const active = opts.postings ?? (await repo.listActivePostings());
   const estimate = await loadSalaryEstimator(repo, { now: opts.now, postings: active });
 
   const updates: Array<{ id: string; estimate: SalaryEstimate | null }> = [];
@@ -420,10 +424,15 @@ export interface BenchmarkStats {
  */
 export async function refreshSalaryBenchmarks(
   repo: Repository,
-  opts: { postings?: Posting[] } = {},
+  opts: {
+    /** the top matches Adzuna is spent on (its free tier is the scarce resource) */
+    postings?: Posting[];
+    /** the active corpus when the caller already loaded it (one load per sync phase) */
+    active?: Posting[];
+  } = {},
 ): Promise<BenchmarkStats> {
   const stats: BenchmarkStats = { levelsFetched: 0, adzunaFetched: 0, adzunaEnabled: hasAdzunaKeys() };
-  const active = await repo.listActivePostings();
+  const active = opts.active ?? (await repo.listActivePostings());
   const targets = active.filter((p) => !hasStatedSalary(p)).map((p) => estimateTargetOf(p)).filter((t): t is EstimateTarget => !!t && ENG.has(t.archetype));
 
   const markets = new Set(targets.map((t) => t.market).filter((m) => LEVELS_MARKET_SLUG[m]));
@@ -584,9 +593,14 @@ export interface BacktestReport {
  */
 export async function backtestSalaryEstimates(
   repo: Repository,
-  opts: { withoutEmployerEvidence?: boolean; calibrated?: boolean } = {},
+  opts: {
+    withoutEmployerEvidence?: boolean;
+    calibrated?: boolean;
+    /** the active corpus when the caller already loaded it */
+    postings?: Posting[];
+  } = {},
 ): Promise<BacktestReport> {
-  const active = await repo.listActivePostings();
+  const active = opts.postings ?? (await repo.listActivePostings());
   const calibrated = opts.calibrated ?? true;
   const estimate = await loadSalaryEstimator(repo, { postings: active, calibrated });
   const rows: Array<{ conf: number; market: string; family: BacktestRow["family"]; inBand: boolean; overlap: boolean; err: number }> = [];
@@ -643,8 +657,11 @@ const CAL_TTL_DAYS = 7;
  * and store a confidence factor per market × role family (`calibrateSalaryScores`), cached a
  * week. A segment without enough stated ranges to judge keeps factor 1 (its entry is cleared).
  */
-export async function calibrateSalaryConfidence(repo: Repository): Promise<Map<string, MarketCalibration>> {
-  const bt = await backtestSalaryEstimates(repo, { withoutEmployerEvidence: true, calibrated: false });
+export async function calibrateSalaryConfidence(
+  repo: Repository,
+  opts: { postings?: Posting[] } = {},
+): Promise<Map<string, MarketCalibration>> {
+  const bt = await backtestSalaryEstimates(repo, { withoutEmployerEvidence: true, calibrated: false, postings: opts.postings });
   const cal = calibrateSalaryScores(bt.rows);
   for (const segment of CAL_SEGMENTS) {
     const c = cal.get(segment);
@@ -662,9 +679,9 @@ export async function calibrateSalaryConfidence(repo: Repository): Promise<Map<s
 }
 
 /** Recalibrate when last week's calibration has expired (cheap, offline). */
-export async function ensureSalaryCalibration(repo: Repository): Promise<boolean> {
+export async function ensureSalaryCalibration(repo: Repository, opts: { postings?: Posting[] } = {}): Promise<boolean> {
   if (await repo.getSalaryCache(CAL_STAMP)) return false;
-  await calibrateSalaryConfidence(repo);
+  await calibrateSalaryConfidence(repo, opts);
   return true;
 }
 

@@ -4,6 +4,7 @@ import { rankTenant, runSync } from "@jobflow/service";
 import type { Ctx } from "../context.js";
 import { EXIT, needsSetup, usage } from "../errors.js";
 import { syncProgressView } from "../render/sync-progress.js";
+import { rankedCount } from "./shared.js";
 
 /**
  * `jobflow sync` — discover + poll what your discovery plan names (preset + your sources +
@@ -57,8 +58,8 @@ export function register(program: Command, ctx: Ctx): void {
         process.off("SIGINT", onSigint);
       }
       const { progress: run, stats, ranked, you } = result;
-      const matches = ranked ? (await repo.listMatches(ctx.tenantId, 1000)).length : 0;
-      const active = (await repo.listActivePostings()).length;
+      const matches = ranked ? await rankedCount(repo, ctx.tenantId) : 0;
+      const active = await repo.countActivePostings();
       const secs = Math.round(run.timing.elapsedMs / 1000);
       const fetched = stats?.fetched ?? run.postings.fetched;
       const errors = run.errors;
@@ -120,8 +121,8 @@ export function register(program: Command, ctx: Ctx): void {
       }
       const spin = ctx.out.spinner("Ranking against your profile");
       await rankTenant(repo, ctx.tenantId).finally(() => spin.stop());
-      const matches = (await repo.listMatches(ctx.tenantId, 1000)).length;
-      const active = (await repo.listActivePostings()).length;
+      const matches = await rankedCount(repo, ctx.tenantId);
+      const active = await repo.countActivePostings();
       ctx.out.emit({ ok: true, matches, activePostings: active }, () => {
         ctx.out.ok(`Ranked ${matches} of ${active} postings for you.`);
         if (!active) ctx.out.hint("Your corpus is empty — run `jobflow sync` (or `jobflow search … --ingest`).");

@@ -32,6 +32,55 @@ export interface KnowledgeSelection {
   skippedRules: string[];
 }
 
+/** What a Markdown import becomes (`parseKnowledgeMarkdown`), before ids/tenant/sourceKey. */
+export interface ParsedKnowledgeMarkdown {
+  title: string;
+  body: string;
+  tags: string[];
+  kind: "notes" | "rules";
+  enabled: boolean;
+}
+
+/**
+ * A Markdown doc with optional front matter (`title`, `tags`, `kind: rules`, `enabled: false`).
+ * Without a front-matter title, the first `# heading` (which then leaves the body), else
+ * `fallbackTitle` (a file name). Shared by the CLI, web and MCP imports so a file reads the
+ * same everywhere.
+ */
+export function parseKnowledgeMarkdown(raw: string, fallbackTitle: string): ParsedKnowledgeMarkdown {
+  // drop a byte-order mark (Windows editors write one), normalize line ends
+  let body = (raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).replace(/\r\n/g, "\n");
+  const meta: Record<string, string> = {};
+  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(body);
+  if (fm) {
+    for (const line of (fm[1] ?? "").split("\n")) {
+      const m = /^([A-Za-z_]+):\s*(.*)$/.exec(line.trim());
+      if (m) meta[m[1]!.toLowerCase()] = m[2]!.trim().replace(/^["']|["']$/g, "");
+    }
+    body = body.slice(fm[0].length);
+  }
+  let title = meta.title ?? "";
+  if (!title) {
+    const h = /^#\s+(.+)\n?/.exec(body.trimStart());
+    if (h) {
+      title = h[1]!.trim();
+      body = body.trimStart().slice(h[0].length);
+    }
+  }
+  const tags = (meta.tags ?? "")
+    .replace(/^\[|\]$/g, "")
+    .split(/[,;]/)
+    .map((t) => t.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+  return {
+    title: title || fallbackTitle,
+    body: body.trim(),
+    tags,
+    kind: meta.kind === "rules" ? "rules" : "notes",
+    enabled: !/^(false|no|off|0)$/i.test(meta.enabled ?? ""),
+  };
+}
+
 const CHUNK_CHARS = 900;
 const STOP = new Set(
   "the and for with you your our are was were this that from into have has will can not but all any its it's who what when where how why role team work engineer engineering senior junior lead staff".split(" "),

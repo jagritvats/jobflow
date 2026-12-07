@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   buildCandidateSkillIndex,
   dedup,
+  projectProfileForResume,
   rankPostings,
   recommendResume,
   resumeEmbeddingText,
@@ -40,7 +41,16 @@ export interface Narrative {
  * binds packages/llm's `rerankMatch` — HONEST_VOICE + the Evidence Bank (invariant #3).
  */
 export interface Narrator {
-  narrate(posting: Posting, prior: { stackNote: string | null; levelNote: string | null; redFlags: string[] }): Promise<Narrative>;
+  /**
+   * `ctx.profile` is the candidate as the WINNING base résumé presents them (its text, skills,
+   * targets — `projectProfileForResume`), so the write-up judges the résumé that would be sent.
+   * Narrators that ignore it fall back to the profile they were built with.
+   */
+  narrate(
+    posting: Posting,
+    prior: { stackNote: string | null; levelNote: string | null; redFlags: string[] },
+    ctx?: { profile: Profile; resume: Resume | null },
+  ): Promise<Narrative>;
   /** model id recorded on each cached narrative */
   model: string;
   /** how many top matches to narrate (default 15) — the LLM cost bound */
@@ -120,7 +130,7 @@ export async function rebuildMatches(
       repo.listEvidence(profile.tenantId),
       repo.listKnowledge(profile.tenantId),
     ]);
-    const skillIndex = buildCandidateSkillIndex(resumes, evidence, kbDocs);
+    const skillIndex = buildCandidateSkillIndex(resumes, evidence, kbDocs, profile.prefs.stackProfile);
     const scoredAll = canonical.map((p) => {
       const multi = scorePostingMulti(p, profile, resumes);
       const advice = multi.winningResume
@@ -185,7 +195,14 @@ export async function rebuildMatches(
 
   const byId = new Map(canonical.map((p) => [p.id, p]));
   const top = opts.narrator?.top ?? DEFAULT_NARRATE_TOP;
-  const n = await applyNarratives(repo, profile, matches.filter((m) => m.rulePass).sort((a, b) => b.score - a.score).slice(0, top), byId, opts.narrator);
+  const n = await applyNarratives(
+    repo,
+    profile,
+    matches.filter((m) => m.rulePass).sort((a, b) => b.score - a.score).slice(0, top),
+    byId,
+    opts.narrator,
+    new Map(resumes.map((r) => [r.id, r])),
+  );
 
   await repo.saveMatches(matches);
 
@@ -205,7 +222,9 @@ const DEFAULT_NARRATE_TOP = 15;
  * Attach LLM narratives to the top matches (§11.6), in place. Each narrative is cached in
  * `generation` (kind "rerank") under a hash of what it was written from — the posting's
  * content and the profile/evidence it's judged against — so every rank reuses it until
- * either changes, and a paid model is only called for new or changed top cards.
+ * either changes, and a paid model is only called for new or changed top cards. With several
+ * résumés the candidate is the WINNING résumé's projection, its id is in the hash, and the
+ * narrative is cached in that résumé's slot (a different winner is a different write-up).
  */
 async function applyNarratives(
   repo: Repository,
@@ -213,21 +232,38 @@ async function applyNarratives(
   top: Match[],
   postings: Map<string, Posting>,
   narrator: Narrator | undefined,
+  resumesById: Map<string, Resume> = new Map(),
 ): Promise<{ narrated: number; fresh: number }> {
   let narrated = 0;
   let fresh = 0;
   if (!top.length) return { narrated, fresh };
   const evidence = await repo.listEvidence(profile.tenantId);
-  const profileKey = hash(
-    JSON.stringify([profile.yoe, profile.levelBand, profile.prefs.stackProfile, profile.prefs.targetArchetypes, profile.prefs.salaryFloor, profile.prefs.currency, evidence.map((e) => e.id).sort()]),
-  );
+  const evidenceKey = evidence.map((e) => e.id).sort();
+  // one projected candidate + key per winning résumé (null = single-résumé mode)
+  const views = new Map<string | null, { profile: Profile; resume: Resume | null; key: string }>();
+  const viewFor = (resumeId: string | null) => {
+    const resume = resumeId ? (resumesById.get(resumeId) ?? null) : null;
+    const id = resume?.id ?? null;
+    let v = views.get(id);
+    if (!v) {
+      const p = resume ? projectProfileForResume(profile, resume) : profile;
+      const base = [p.yoe, p.levelBand, p.prefs.stackProfile, p.prefs.targetArchetypes, p.prefs.salaryFloor, p.prefs.currency, evidenceKey];
+      // single-résumé mode keeps the pre-multi-résumé key, so cached write-ups stay valid
+      const key = hash(JSON.stringify(resume ? [resume.id, hash(p.masterResume), ...base] : base));
+      v = { profile: p, resume, key };
+      views.set(id, v);
+    }
+    return v;
+  };
   for (const m of top) {
     const posting = postings.get(m.postingId);
     if (!posting) continue;
+    const view = viewFor(m.resumeId ?? null);
+    const profileKey = view.key;
     const inputHash = hash(`${profileKey}|${posting.embedKey ?? hash(`${posting.title}
 ${posting.jdText}`)}`);
     let narrative: Narrative | null = null;
-    const cached = await repo.getGeneration(profile.tenantId, posting.id, "rerank");
+    const cached = await repo.getGeneration(profile.tenantId, posting.id, "rerank", "", view.resume?.id ?? null);
     if (cached?.inputHash === inputHash) {
       try {
         narrative = JSON.parse(cached.content) as Narrative;
@@ -237,12 +273,16 @@ ${posting.jdText}`)}`);
     }
     if (!narrative && narrator) {
       try {
-        narrative = await narrator.narrate(posting, { stackNote: m.stackNote, levelNote: m.levelNote, redFlags: m.redFlags });
+        narrative = await narrator.narrate(
+          posting,
+          { stackNote: m.stackNote, levelNote: m.levelNote, redFlags: m.redFlags },
+          { profile: view.profile, resume: view.resume },
+        );
         await repo.saveGeneration({
           id: randomUUID(),
           tenantId: profile.tenantId,
           postingId: posting.id,
-          baseResumeId: m.resumeId ?? null,
+          baseResumeId: view.resume?.id ?? null,
           kind: "rerank",
           prompt: "",
           content: JSON.stringify(narrative),

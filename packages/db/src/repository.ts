@@ -62,8 +62,15 @@ export interface Repository {
   upsertPosting(p: NewPosting): Promise<Posting>;
   getPosting(id: string): Promise<Posting | null>;
   listActivePostings(): Promise<Posting[]>;
+  /** ids of active postings only: for callers that fan out per id, without loading ~18k JD texts. */
+  listActivePostingIds(): Promise<string[]>;
   /** fast count of active postings (no row/embedding deserialization). */
   countActivePostings(): Promise<number>;
+  /**
+   * ids of ACTIVE postings whose id starts with `prefix` (case-insensitive; only hex digits and
+   * dashes are matched), at most `limit` (default 50) — a short-ref lookup that never loads rows.
+   */
+  findPostingIdsByPrefix(prefix: string, limit?: number): Promise<string[]>;
   listPostingsByCompany(companyId: string): Promise<Posting[]>;
   /**
    * Point a duplicate at its cluster's canonical posting, or clear the pointer with null
@@ -130,8 +137,18 @@ export interface Repository {
   listResumes(tenantId: string): Promise<Resume[]>;
   getResume(tenantId: string, id: string): Promise<Resume | null>;
   getResumeBySlug(tenantId: string, slug: string): Promise<Resume | null>;
-  /** upsert by id (or (tenant, slug)), never across tenants */
+  /**
+   * Upsert, never across tenants. Slugs are unique per tenant case-insensitively, and lookups by
+   * slug are case-insensitive. When `r.slug` already names a row of this tenant, THAT row is
+   * updated (keeping its id and createdAt) even if `r.id` points at another row — the slug wins;
+   * otherwise the row with `r.id` is updated (keeping its createdAt), or a new one inserted.
+   */
   saveResume(r: Resume): Promise<Resume>;
+  /**
+   * Delete one résumé. Matches and applications that pointed at it keep their rows with
+   * `resumeId` / `baseResumeId` cleared (FK `on delete set null`); drafts generated FROM it
+   * are deleted (`on delete cascade`, migration 0025) — they have no base left to be judged against.
+   */
   deleteResume(tenantId: string, id: string): Promise<void>;
   /** mark one résumé as default (clears isDefault on others of this tenant). */
   setDefaultResume(tenantId: string, id: string): Promise<void>;
@@ -168,10 +185,20 @@ export interface Repository {
   putSalaryCache(entry: SalaryCacheEntry): Promise<void>;
 
   // ── generation cache (evidence-grounded drafts; §4 "Customize") ──
-  /** latest draft for a (tenant, posting|null, kind, prompt) slot — the cache lookup. */
-  getGeneration(tenantId: string, postingId: string | null, kind: GenerationKind, prompt?: string): Promise<Generation | null>;
+  /**
+   * The cache lookup: the draft in a (tenant, posting|null, kind, prompt, base résumé) slot.
+   * `baseResumeId` null = drafted from the profile (no named résumé); a string = from that
+   * résumé; omitted = the newest draft in the slot from ANY base (the pre-multi-résumé lookup).
+   */
+  getGeneration(
+    tenantId: string,
+    postingId: string | null,
+    kind: GenerationKind,
+    prompt?: string,
+    baseResumeId?: string | null,
+  ): Promise<Generation | null>;
   listGenerations(tenantId: string, postingId?: string | null): Promise<Generation[]>;
-  /** replace-the-slot upsert: one row per (tenant, posting, kind, prompt). */
+  /** replace-the-slot upsert: one row per (tenant, posting, kind, prompt, baseResumeId ?? null). */
   saveGeneration(g: Generation): Promise<Generation>;
   /** force-refresh: drop cached drafts (all, or just one posting's). */
   clearGenerations(tenantId: string, opts?: { postingId?: string | null }): Promise<number>;

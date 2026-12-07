@@ -26,6 +26,15 @@ All notable changes to JobFlow are documented here. The format follows
   treat it as a gap. Web Profile → Résumés, `jobflow resumes list|show|import --as|default|rm`,
   `jobflow resumes import-workspace` for a Resume Workspace export, `feed --resume/--advice`,
   `tailor --base`, and `bestResume` / `recommendedResume` in the MCP tools.
+- **Close call** advice when two résumés score within 2 points; a must-have skill that none
+  of your material shows is always a gap. Applications remember which résumé you applied
+  with (web picker, `apply/track --resume`), and the apply plan and local agent attach that
+  résumé's file or say why they can't — never a different one. Tailored drafts are kept per
+  base résumé (migration 0025). Rename and edit résumés on the web. MCP `list_resumes`.
+- **Knowledge base on the web**: Profile → Knowledge base (import, paste, edit, on/off,
+  rules/notes) and "what will a draft for this job get?" on the job page. MCP `list_knowledge`.
+- **Load more** on the feed (`offset` paging); "ranked" counts are true totals, not capped at 1000.
+- Guides: several résumés, knowledge base, feed size and filters.
 - **Résumé lint**: tailored drafts report one-page fit, over-long bullets and JD keyword
   coverage (web Tailor, `jobflow tailor`, MCP).
 - **Feed filters**: minimum pay, pay currency, stated pay only, hide unpriced roles, by résumé,
@@ -45,6 +54,8 @@ All notable changes to JobFlow are documented here. The format follows
   ignores "$500k ARR"-style figures and no longer scales hourly INR into lakhs
   (`SALARY_PARSE_VERSION` 2: syncs re-parse once).
 - **Lighter reads**: counts use count queries, and match lists no longer carry embeddings.
+  A sync's pay-estimate step reads the posting table once instead of up to five times, and
+  id lookups and rechecks no longer load every posting.
 
 ### Fixed
 - **Next dev reloads** no longer lose the local database: the lock recognises its own process

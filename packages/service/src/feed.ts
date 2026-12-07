@@ -146,6 +146,8 @@ export interface FeedData {
     hiddenTotal?: number;
     /** cards folded under a sibling's card ("also posted for …"), counted, never hidden silently */
     siblingsFolded?: number;
+    /** more cards follow this page (ask again with `offset` + the page size) */
+    hasMore?: boolean;
   };
   pay: {
     displayCurrency: string | null;
@@ -170,6 +172,11 @@ export interface FeedOptions {
    */
   view?: string | SearchQueryInput | null;
   limit?: number;
+  /**
+   * skip this many cards (after grouping, the view and the employer spread) before taking
+   * `limit` — "load more" paging. `stats.hasMore` says whether another page exists.
+   */
+  offset?: number;
   /**
    * spread the page across employers (default true): at most 3 cards per company in any 20,
    * the rest following later (`diversifyByCompany`). Order only — no score changes, nothing
@@ -276,19 +283,27 @@ export async function getFeed(repo: Repository, tenantId: string, opts: FeedOpti
   await ensureTenant(repo, tenantId);
   const profile = await repo.getProfile(tenantId);
   const limit = opts.limit ?? profile?.prefs.feedSize ?? DEFAULT_FEED_SIZE;
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  // everything up to the end of this page has to be read to cut it in the right place
+  const want = offset + limit;
   const onboarded = isOnboarded(profile);
   const spread = opts.diversify !== false;
   const group = opts.groupSiblings !== false;
   if (!onboarded) {
-    const fetched = await browsePostings(repo, group ? limit * 2 : limit);
+    const fetchN = group ? want * 2 : want;
+    const fetched = await browsePostings(repo, fetchN);
     const folded = group ? foldSiblings(fetched, (p) => p) : null;
-    const browse = (folded ? folded.shown : fetched).slice(0, limit);
-    if (browse.length === 0 && opts.bootstrap !== false) void startCorpusSync(repo, undefined, undefined, { trigger: "first_run" });
+    const all = folded ? folded.shown : fetched;
+    // spread the whole run, then cut the page, so page 2 continues page 1's order
+    const ordered = spread ? diversifyByCompany(all, (p) => diversifyKey(p.companyName)) : all;
+    const browse = ordered.slice(offset, want);
+    if (fetched.length === 0 && opts.bootstrap !== false) void startCorpusSync(repo, undefined, undefined, { trigger: "first_run" });
     const sibs = new Map(browse.map((p) => [p.id, (folded?.siblings.get(p) ?? []).map((s) => ({ posting: s, score: 0 }))]));
-    return shapeBrowse(repo, tenantId, spread ? diversifyByCompany(browse, (p) => diversifyKey(p.companyName)) : browse, sibs);
+    const data = await shapeBrowse(repo, tenantId, browse, sibs);
+    return { ...data, stats: { ...data.stats, hasMore: ordered.length > want || fetched.length >= fetchN } };
   }
   // fetch past the page when grouping, so a folded sibling's place doesn't take a slot
-  const fetchLimit = group ? Math.min(limit * 3, Math.max(limit, 600)) : limit;
+  const fetchLimit = group ? Math.min(want * 3, Math.max(want, 600)) : want;
   let matches = await repo.listMatches(tenantId, fetchLimit);
   if (matches.length === 0 && opts.bootstrap !== false) {
     const activeCount = await repo.countActivePostings();
@@ -298,17 +313,22 @@ export async function getFeed(repo: Repository, tenantId: string, opts: FeedOpti
       matches = await repo.listMatches(tenantId, fetchLimit);
     }
   }
+  // the store had more rows than were read: another page exists even if this read ends here
+  const storeHasMore = matches.length >= fetchLimit;
   if (opts.workableOnly && profile) matches = matches.filter((m) => workableFor(m.posting.location, profile.prefs) !== false);
-  // the spread runs on what is SHOWN (after the view), so its windows are the page's
+  // the spread runs on what is SHOWN (after the view), over the whole run so pages continue
+  // each other's order; the page is cut after it
   const order = (ms: typeof matches) => (spread ? diversifyByCompany(ms, (m) => diversifyKey(m.posting.companyName), { scoreOf: (m) => m.score }) : ms);
   // sibling groups fold AFTER the view (a hidden sibling isn't "also posted"), before the page cut
   const page = async (ms: typeof matches) => {
     const folded = group ? foldSiblings(ms, (m) => m.posting) : null;
-    const shown = (folded ? folded.shown : ms).slice(0, limit);
+    const ordered = order(folded ? folded.shown : ms);
+    const shown = ordered.slice(offset, want);
     const sibs = new Map(shown.map((m) => [m.posting.id, (folded?.siblings.get(m) ?? []).map((s) => ({ posting: s.posting, score: s.score }))]));
-    const data = await shape(repo, tenantId, order(shown), sibs);
+    const data = await shape(repo, tenantId, shown, sibs);
     const siblingsFolded = [...sibs.values()].reduce((n, xs) => n + xs.length, 0);
-    return group ? { ...data, stats: { ...data.stats, siblingsFolded } } : data;
+    const hasMore = ordered.length > want || storeHasMore;
+    return { ...data, stats: { ...data.stats, hasMore, ...(group ? { siblingsFolded } : {}) } };
   };
   if (opts.view) {
     const query = typeof opts.view === "string" ? (await repo.getSavedSearch(tenantId, opts.view))?.query : opts.view;

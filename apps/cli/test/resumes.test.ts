@@ -232,10 +232,10 @@ describe("jobflow resumes + multi-résumé feed / show / tailor", () => {
     expect(imp.code, imp.err).toBe(0);
     expect(imp.json().ranked).toBe(true);
 
-    // feed shows concise `best: <slug>` badge
+    // feed shows a concise `best: <slug>` badge (or `close call: <a> or <b>` when two are within a few points)
     const feedAll = await cli(["feed"]);
     expect(feedAll.code, feedAll.err).toBe(0);
-    expect(feedAll.out).toMatch(/best: (ai|backend)/);
+    expect(feedAll.out).toMatch(/best: (ai|backend)|close call: (ai|backend) or (ai|backend)/);
 
     // feed --resume ai filters to AI winners only
     const feedAi = await cli(["--json", "feed", "--resume", "ai"]);
@@ -285,5 +285,28 @@ describe("jobflow resumes + multi-résumé feed / show / tailor", () => {
 
     // unknown --base exits 3
     expect((await cli(["tailor", backendJob.id, "--kind", "resume-md", "--base", "nonexistent"])).code).toBe(3);
+
+    // track add --resume / apply --resume record the base résumé on the application
+    const tracked = await cli(["--json", "track", "add", aiJob.id, "--resume", "backend"]);
+    expect(tracked.code, tracked.err).toBe(0);
+    const backendId = (await repo.listResumes(tracked.json().tenantId)).find((r) => r.slug === "backend")!.id;
+    expect(tracked.json().baseResumeId).toBe(backendId);
+    const applied = await cli(["--json", "apply", backendJob.id, "--resume", "ai"]);
+    expect(applied.code, applied.err).toBe(0);
+    expect(applied.json().submitted).toBe(false);
+    // workspace résumés carry no file → nothing to attach, and the resolver says why
+    expect(applied.json().resume.source).toBe("none");
+    expect(typeof applied.json().resume.reason === "string" || applied.json().resume.reason === null).toBe(true);
+    expect((await cli(["track", "add", aiJob.id, "--resume", "nonexistent"])).code).toBe(3);
+    expect((await cli(["apply", backendJob.id, "--resume", "nonexistent"])).code).toBe(3);
+  });
+
+  it("`resumes add` is `resumes import`", async () => {
+    await cli(["init", "--yes", "--sample"]);
+    const txt = join(tmp.dir, "data.txt");
+    writeFileSync(txt, "Sam Placeholder\nData engineer: Spark, Airflow, Python, SQL.\n");
+    const added = await cli(["--json", "resumes", "add", txt, "--as", "data", "--name", "Data Eng"]);
+    expect(added.code, added.err).toBe(0);
+    expect(added.json().resume).toMatchObject({ slug: "data", name: "Data Eng" });
   });
 });

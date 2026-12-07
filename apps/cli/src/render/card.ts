@@ -30,6 +30,27 @@ export function experienceLabel(e: FeedCard["experience"]): string | null {
   return `${range} yrs`;
 }
 
+/**
+ * The résumé tag on a card: "best: ai", or "close call: ai or backend" when the top two base
+ * résumés score within a few points of each other (advice `close_call`) — then either is a
+ * fair pick and the card says so instead of pretending one clearly wins.
+ */
+export function resumeTag(br: FeedCard["bestResume"], compact = false): string | null {
+  if (!br) return null;
+  const runnerUp = br.advice?.action === "close_call" ? br.advice.runnerUp : null;
+  if (runnerUp) return compact ? `close:${br.slug}/${runnerUp.slug}` : `close call: ${br.slug} or ${runnerUp.slug}`;
+  return compact ? `best:${br.slug}` : `best: ${br.slug}`;
+}
+
+/** the advice line: the scorer's own summary (a close call's already names both résumés and their scores) */
+export function adviceText(advice: NonNullable<FeedCard["bestResume"]>["advice"]): string | null {
+  if (!advice) return null;
+  if (advice.action === "close_call" && advice.runnerUp && !/close call/i.test(advice.summary)) {
+    return `close call: ${advice.resumeSlug} or ${advice.runnerUp.slug} — ${advice.summary}`;
+  }
+  return advice.summary;
+}
+
 export function scoreBadge(out: Out, score: number, scored: boolean): string {
   if (!scored) return out.dim(" -- ");
   const s = String(score).padStart(3, " ");
@@ -57,7 +78,7 @@ export function renderCard(out: Out, c: CardLike, idx: number, opts: { scored: b
   // the same role posted for other countries, folded under this card: each is `jobflow show <id>`
   if (c.alsoPosted) lines.push(indent + out.dim(`${c.alsoPosted} — ${(c.siblings ?? []).slice(0, 4).map((s) => `${s.place} ${s.id.slice(0, 8)}`).join(", ")}`));
   const tags = [
-    c.bestResume ? out.cyan(`best: ${c.bestResume.slug}`) : null,
+    c.bestResume ? out.cyan(resumeTag(c.bestResume)!) : null,
     (c.presets ?? []).length ? out.cyan((c.presets ?? []).map((p) => `#${p}`).join(" ")) : null,
     c.applied ? out.green("applied") : null,
     c.bookmarked ? "bookmarked" : null,
@@ -78,7 +99,7 @@ export function cardRows(out: Out, cards: CardLike[], scored: boolean): string[]
     locationLabel(c),
     compLabel(c) ?? "",
     ago(c.ageDays),
-    [c.bestResume ? `best:${c.bestResume.slug}` : null, c.agency ? "agency" : null, ...(c.presets ?? []).map((p) => `#${p}`)].filter(Boolean).join(" "),
+    [resumeTag(c.bestResume, true), c.agency ? "agency" : null, ...(c.presets ?? []).map((p) => `#${p}`)].filter(Boolean).join(" "),
   ]);
 }
 

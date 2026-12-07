@@ -88,6 +88,7 @@ export function register(program: Command, ctx: Ctx): void {
 
   cmd
     .command("import")
+    .alias("add")
     .description("import a résumé file (PDF, DOCX, LaTeX, Markdown, TXT) as a named base résumé")
     .argument("<file>", "path to the résumé file")
     .option("--as <slug>", "short unique handle (e.g. backend, ai, startup)")

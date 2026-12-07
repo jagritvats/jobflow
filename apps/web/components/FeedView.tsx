@@ -60,6 +60,7 @@ const RESUME_ACTION_OPTIONS: Array<{ id: ResumeActionFilter; label: string; titl
   { id: "use_as_is", label: "apply as-is", title: "Winning résumé already covers the posting's core skills" },
   { id: "tailor", label: "worth tailoring", title: "You have matching skills in another résumé, Evidence Bank, or Knowledge Base that tailoring can pull in" },
   { id: "gap", label: "skill gap", title: "Posting asks for skills absent from your material" },
+  { id: "close_call", label: "close call", title: "Two of your résumés score within a few points — either works; pick by the role" },
 ];
 
 type Tab = FeedTab;
@@ -97,6 +98,17 @@ export function FeedView({
     initialViewData ? { total: initialViewData.stats.hiddenTotal ?? 0, by: initialViewData.stats.hidden ?? {} } : null,
   );
   const [loadingTab, setLoadingTab] = useState(false);
+  // server paging (`stats.hasMore`): how many cards each list has been SERVED (the next page's
+  // offset — hides and drops on this page don't shift it) and whether the server has more
+  const [served, setServed] = useState<Record<string, number>>(() => ({
+    all: initial.cards.length,
+    ...(initialView && initialViewData ? { [`view:${initialView}`]: initialViewData.cards.length } : {}),
+  }));
+  const [moreOnServer, setMoreOnServer] = useState<Record<string, boolean>>(() => ({
+    all: !!initial.stats.hasMore,
+    ...(initialView && initialViewData ? { [`view:${initialView}`]: !!initialViewData.stats.hasMore } : {}),
+  }));
+  const [loadingMore, setLoadingMore] = useState(false);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [filters, setFilters] = useState<FeedFilters>(() => hydrateFilters(initialFilters));
   // ordering, not filtering: spread the list across companies (≤3 per 20), or score order only
@@ -149,9 +161,12 @@ export function FeedView({
       const url = t.kind === "view" ? `/api/postings?search=${encodeURIComponent(t.id)}` : `/api/postings?view=${t.kind === "saved" ? "bookmarks" : "archived"}`;
       const r = await fetch(url, { cache: "no-store" });
       const d = r.ok ? await r.json() : { cards: [] };
-      setTabCards((s) => ({ ...s, [tabKey(t)]: (d.cards as FeedCard[]) ?? [] }));
+      const list = (d.cards as FeedCard[]) ?? [];
+      setTabCards((s) => ({ ...s, [tabKey(t)]: list }));
       if (t.kind === "view") {
         setViewHidden({ total: d.hiddenTotal ?? 0, by: d.hidden ?? {} });
+        setServed((s) => ({ ...s, [tabKey(t)]: list.length }));
+        setMoreOnServer((s) => ({ ...s, [tabKey(t)]: !!d.hasMore }));
       }
     } finally {
       setLoadingTab(false);
@@ -263,10 +278,10 @@ export function FeedView({
     return counts;
   }, [baseCards]);
   const actionCounts = useMemo(() => {
-    const counts: Record<ResumeActionFilter, number> = { use_as_is: 0, tailor: 0, gap: 0 };
+    const counts: Record<ResumeActionFilter, number> = { use_as_is: 0, tailor: 0, gap: 0, close_call: 0 };
     for (const c of baseCards) {
-      const act = c.bestResume?.advice?.action;
-      if (act && act in counts) counts[act]++;
+      const act = c.bestResume?.advice?.action as string | undefined;
+      if (act && act in counts) counts[act as ResumeActionFilter]++;
     }
     return counts;
   }, [baseCards]);
@@ -282,7 +297,7 @@ export function FeedView({
     return known;
   }, [data.resumes, filters.resumes]);
   const showResumeFilter = feedResumes.length > 0 || filters.resumes.size > 0 || filters.resumeActions.size > 0;
-  const hasAnyAdvice = actionCounts.use_as_is + actionCounts.tailor + actionCounts.gap > 0 || filters.resumeActions.size > 0;
+  const hasAnyAdvice = actionCounts.use_as_is + actionCounts.tailor + actionCounts.gap + actionCounts.close_call > 0 || filters.resumeActions.size > 0;
 
   // ── sync: start in the background, poll progress, swap the jobs in when done ──
   const reloadFeed = useCallback(async () => {
@@ -290,7 +305,11 @@ export function FeedView({
       fetch("/api/postings?view=feed", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/progress", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
     ]);
-    if (f) setData(f);
+    if (f) {
+      setData(f);
+      setServed((s) => ({ ...s, all: (f as FeedData).cards.length }));
+      setMoreOnServer((s) => ({ ...s, all: !!(f as FeedData).stats.hasMore }));
+    }
     if (p) setProgress(p);
     return { feed: f as FeedData | null, progress: p as SetupProgress | null };
   }, []);
@@ -356,11 +375,13 @@ export function FeedView({
     }
   }
 
-  async function markApplied(card: FeedCard) {
+  async function markApplied(card: FeedCard, baseResumeId?: string) {
     if (card.applied) return;
     patchCard(card.id, (c) => ({ ...c, applied: true }));
-    await send("/api/applications", { postingId: card.id, status: "applied" });
-    flash(`Marked “${card.title}” at ${card.company} as applied.`);
+    // the résumé that went out is remembered on the application (the server defaults to the recommended one)
+    await send("/api/applications", { postingId: card.id, status: "applied", ...(baseResumeId ? { baseResumeId } : {}) });
+    const withName = baseResumeId ? (data.resumes ?? []).find((r) => r.id === baseResumeId)?.name : null;
+    flash(`Marked “${card.title}” at ${card.company} as applied${withName ? ` with ${withName}` : ""}.`);
     setProgress((p) => ({ ...p, steps: p.steps.map((s) => (s.id === "track" ? { ...s, done: true } : s)) }));
   }
 
@@ -373,6 +394,43 @@ export function FeedView({
     } else {
       dropCard(card.id, "hidden");
       flash(`“${card.title}” is back in your jobs.`);
+    }
+  }
+
+  // ── server paging: the next page of the ranked list (or of a saved-search view), appended ──
+  const listKey = tab.kind === "all" ? "all" : tab.kind === "view" ? tabKey(tab) : null;
+  const hasMore = listKey ? !!moreOnServer[listKey] : false;
+  async function loadMore() {
+    if (!listKey || loadingMore) return;
+    const t = tab;
+    const offset = served[listKey] ?? 0;
+    const url =
+      t.kind === "view"
+        ? `/api/postings?search=${encodeURIComponent(t.id)}&offset=${offset}`
+        : `/api/postings?view=feed&offset=${offset}`;
+    setLoadingMore(true);
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) {
+        flash("Couldn't load more jobs — try again.");
+        return;
+      }
+      const d = await r.json();
+      const incoming = ((d.cards as FeedCard[]) ?? []).filter(Boolean);
+      const current = t.kind === "all" ? data.cards : tabCards[listKey] ?? [];
+      const seen = new Set(current.map((c) => c.id));
+      const fresh = incoming.filter((c) => !seen.has(c.id));
+      // an empty page ends paging even if the server still says "more" (never a dead button)
+      const more = incoming.length > 0 && (t.kind === "view" ? !!d.hasMore : !!d.stats?.hasMore);
+      if (t.kind === "all") setData((prev) => ({ ...prev, cards: [...prev.cards, ...fresh], stats: { ...prev.stats, hasMore: more } }));
+      else setTabCards((s) => ({ ...s, [listKey]: [...(s[listKey] ?? []), ...fresh] }));
+      setServed((s) => ({ ...s, [listKey]: offset + incoming.length }));
+      setMoreOnServer((s) => ({ ...s, [listKey]: more }));
+      // the progressive window grows to include the new page
+      setVisibleCount((n) => Math.max(n, cards.length) + fresh.length);
+      if (fresh.length === 0) flash("No more jobs to load.");
+    } finally {
+      setLoadingMore(false);
     }
   }
 
@@ -521,7 +579,7 @@ export function FeedView({
               <div className="rail-sub" aria-label="Apply readiness">
                 <span className="rail-sub__label">apply readiness</span>
                 <div className="chip-row">
-                  {RESUME_ACTION_OPTIONS.map((opt) => {
+                  {RESUME_ACTION_OPTIONS.filter((opt) => opt.id !== "close_call" || actionCounts.close_call > 0 || filters.resumeActions.has(opt.id)).map((opt) => {
                     const count = actionCounts[opt.id];
                     return (
                       <Chip
@@ -959,6 +1017,7 @@ export function FeedView({
                   onHide={hide}
                   onMarkApplied={markApplied}
                   moreAtCompany={more.get(i) ?? 0}
+                  resumes={data.resumes}
                 />
               ))}
             </div>
@@ -975,6 +1034,14 @@ export function FeedView({
                     Show all ({remainingCards} remaining)
                   </Button>
                 )}
+              </div>
+            )}
+            {remainingCards === 0 && hasMore && (
+              <div className="feed-more feed-more--server">
+                <span className="hint">More roles are ranked below these.</span>
+                <Button variant="secondary" size="sm" icon="plus" onClick={() => void loadMore()} disabled={loadingMore} aria-busy={loadingMore || undefined}>
+                  {loadingMore ? "Loading…" : "Load more"}
+                </Button>
               </div>
             )}
           </>

@@ -46,7 +46,9 @@ export async function enrichTopMatches(
   const matches = await repo.listMatches(opts.tenantId, limit);
   // Fetch market-wide benchmarks FIRST (few requests, prices the entire corpus) before
   // per-company ladders so we never hit upstream rate limits before market pages populate.
-  const bench = await refreshSalaryBenchmarks(repo, { postings: matches.map((m) => m.posting) });
+  // the active corpus, read once for this run (benchmarks, top employers, calibration, estimates)
+  const active = await repo.listActivePostings();
+  const bench = await refreshSalaryBenchmarks(repo, { postings: matches.map((m) => m.posting), active });
   // the pay markets each top company is hiring in (among its top matches + active postings)
   const marketsByCompany = new Map<string, Set<string>>();
   const orderedTargets: Array<{ companyId: string; companyName: string }> = [];
@@ -68,7 +70,6 @@ export async function enrichTopMatches(
   // Also enrich the highest-volume active employers (e.g. major India/US boards) so their
   // levels.fyi ladders price the bulk of the feed, not just one tenant's top-N matches.
   if (extraTopCompanies > 0) {
-    const active = await repo.listActivePostings();
     const byCompany = new Map<string, { name: string; count: number; markets: Set<string> }>();
     for (const p of active) {
       const entry = byCompany.get(p.companyId) ?? { name: p.companyName, count: 0, markets: new Set<string>() };
@@ -116,8 +117,8 @@ export async function enrichTopMatches(
     }
   }
 
-  await ensureSalaryCalibration(repo);
-  const estimate = await estimatePostingSalaries(repo);
+  await ensureSalaryCalibration(repo, { postings: active });
+  const estimate = await estimatePostingSalaries(repo, { postings: active });
   return {
     companiesEnriched,
     companyLaddersFetched,

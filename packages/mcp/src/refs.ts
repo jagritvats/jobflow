@@ -63,7 +63,8 @@ export async function findPosting(repo: Repository, tenantId: string, transient:
   if (UUID.test(r)) id = r;
   else if (/^[0-9a-f-]{4,}$/.test(r)) {
     const ids = new Set(transient.ids().filter((x) => x.startsWith(r)));
-    for (const p of await repo.listActivePostings()) if (p.id.startsWith(r)) ids.add(p.id);
+    // a prefix lookup in the store, not a load of every posting (the cap only bounds the "matches N" count)
+    for (const id of await repo.findPostingIdsByPrefix(r, 50)) ids.add(id);
     for (const a of await repo.listApplications(tenantId)) if (a.postingId.startsWith(r)) ids.add(a.postingId);
     if (ids.size === 0) throw new ToolError(`No posting id starts with "${r}".`, "Use an id from list_jobs or search_jobs.");
     if (ids.size > 1) throw new ToolError(`"${r}" matches ${ids.size} postings — use more characters (or the full id).`);

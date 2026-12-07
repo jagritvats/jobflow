@@ -80,7 +80,7 @@ export function register(program: Command, ctx: Ctx): void {
           detail: profile.prefs.contact.email ? "email set (needed to fill forms)" : "no email — forms can't be filled",
           fix: profile.prefs.contact.email ? undefined : "jobflow profile set email you@example.com",
         });
-        const active = (await repo.listActivePostings()).length;
+        const active = await repo.countActivePostings();
         add({ name: "corpus", status: active ? "ok" : "warn", detail: `${active} active postings`, fix: active ? undefined : "jobflow sync" });
 
         // ── model ──

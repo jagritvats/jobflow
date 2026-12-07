@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ResumeAdviceAction } from "@jobflow/core";
 import type { FeedCard } from "@jobflow/service";
 
 /**
@@ -23,13 +24,16 @@ export const BestResumeOut = z
     slug: z.string(),
     name: z.string(),
     score: z.number(),
-    scores: z.record(z.number()),
-    action: z.enum(["use_as_is", "tailor", "gap"]).nullable(),
+    scores: z.record(z.number()).describe("every base résumé's score for this job, by slug"),
+    action: ResumeAdviceAction.nullable().describe(
+      "use_as_is = send the winning résumé as it is; tailor = it misses skills the user's OTHER material has (tailoring may pull them in); gap = the job asks for skills absent from all their material; close_call = the top two résumés are within a few points (runnerUp) — either is a fair pick",
+    ),
     advice: z.string().nullable(),
+    runnerUp: z.object({ slug: z.string(), score: z.number() }).nullable().optional().describe("the second-best résumé when it is within a few points"),
     addableSkills: z.array(z.string()).optional(),
     missingSkills: z.array(z.string()).optional(),
   })
-  .describe("winning base résumé, per-résumé score map, and honest apply/tailor/gap advice (present in multi-résumé mode)");
+  .describe("winning base résumé, per-résumé score map, and honest use_as_is/tailor/gap/close_call advice (present in multi-résumé mode)");
 
 export const JobSummaryOut = z.object({
   id: z.string().describe("posting id — pass it (or a unique prefix of ≥ 4 characters) to get_job, track_application, prepare_application, draft_document"),
@@ -119,6 +123,7 @@ export function summarize(c: FeedCard, scored: boolean): JobSummary {
             advice: c.bestResume.advice?.summary ?? null,
             ...(c.bestResume.advice
               ? {
+                  runnerUp: c.bestResume.advice.runnerUp ? { slug: c.bestResume.advice.runnerUp.slug, score: c.bestResume.advice.runnerUp.score } : null,
                   addableSkills: c.bestResume.advice.addableSkills,
                   missingSkills: c.bestResume.advice.missingSkills,
                 }
@@ -142,13 +147,18 @@ export function jobLines(j: JobSummary, i?: number): string {
     j.applied ? "already applied" : null,
   ].filter(Boolean);
   const lines = [head, `   ${meta.join(" · ")}`];
-  if (j.bestResume) lines.push(`   resume: best ${j.bestResume.slug}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`);
+  if (j.bestResume) lines.push(`   resume: ${resumePick(j.bestResume)}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`);
   if (j.fitNote) lines.push(`   fit: ${j.fitNote}`);
   if (j.alsoPostedFor.length) lines.push(`   also posted for: ${j.alsoPostedFor.map((x) => `${x.place} (${x.id})`).join(", ")}`);
   if (j.levelNote) lines.push(`   level: ${j.levelNote}`);
   if (j.redFlags.length) lines.push(`   watch: ${j.redFlags.join(" · ")}`);
   lines.push(`   id: ${j.id}`);
   return lines.join("\n");
+}
+
+/** "best ai", or "close call: ai or backend" when the top two résumés are within a few points */
+export function resumePick(b: NonNullable<JobSummary["bestResume"]>): string {
+  return b.action === "close_call" && b.runnerUp ? `close call: ${b.slug} or ${b.runnerUp.slug}` : `best ${b.slug}`;
 }
 
 /** "asks 3–5 yrs", "asks 4 yrs (stretch)" — null when the posting states none */

@@ -1,9 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { stat, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FileStore, Repository } from "@jobflow/db";
 import { defaultDataDir, ensurePrivateDir } from "@jobflow/db";
-import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, type Application, type Posting, type Profile, type Resume, type ResumeAdvice } from "@jobflow/core";
+import {
+  ApplicationStatus,
+  COVER_LETTER_ANSWER_KEY,
+  resolveResumeAttachment,
+  type Application,
+  type Posting,
+  type Profile,
+  type Resume,
+  type ResumeAdvice,
+  type ResumeAttachment,
+  type StoredFile,
+} from "@jobflow/core";
 import {
   buildFillPlan,
   mapContactToApplicant,
@@ -30,9 +42,12 @@ export interface ApplyResume {
   source: "tailored" | "resume" | "profile" | "none";
   /** the file is on disk (a stale path is reported, never silently attached) */
   exists: boolean;
-  /** when source === "resume", which named base résumé was chosen */
+  /** when source === "resume", which named base résumé was chosen (on "none": the chosen one that has no file) */
   resumeSlug?: string | null;
   resumeName?: string | null;
+  resumeId?: string | null;
+  /** why nothing is attached (source "none"), in words a person can act on */
+  reason?: string | null;
 }
 
 export interface RecommendedResumeSummary {
@@ -71,52 +86,50 @@ export class ApplyError extends Error {
   }
 }
 
-async function onDisk(path: string | null | undefined): Promise<boolean> {
-  if (!path) return false;
+/** a plain path that exists as a file (sync: the resolver is pure and takes answers, not promises) */
+export function fileOnDisk(path: string): boolean {
   try {
-    return (await stat(path)).isFile();
+    return statSync(path).isFile();
   } catch {
     return false;
   }
 }
 
 /**
- * The résumé to attach (single shared resolver for apply plan & form-filler):
- *   1. this application's tailored PDF
- *   2. explicitly chosen base résumé's file (app.baseResumeId)
- *   3. recommended winning base résumé's file (match.resumeId)
- *   4. default base résumé's file
- *   5. legacy profile résumé (contact.resumePath, else profile.resumeFile)
+ * Resolve every stored upload (each résumé's file + the profile's) to a local path once, so the
+ * pure core resolver can be asked synchronously. Missing files map to null.
  */
-async function resolveResume(
-  profile: Profile,
-  app: Application | null,
-  resumes: readonly Resume[],
-  recommendedId: string | null,
+export async function storedPathsFor(
   files: FileStore | null,
-): Promise<ApplyResume> {
-  if (app?.tailoredResumeUrl) return { path: app.tailoredResumeUrl, source: "tailored", exists: await onDisk(app.tailoredResumeUrl) };
-  if (files && resumes.length) {
-    const byId = new Map(resumes.map((r) => [r.id, r]));
-    const candidates = [
-      app?.baseResumeId ? byId.get(app.baseResumeId) : undefined,
-      recommendedId ? byId.get(recommendedId) : undefined,
-      resumes.find((r) => r.isDefault),
-      resumes[0],
-    ].filter((r): r is Resume => !!r);
-    for (const r of candidates) {
-      if (!r.resumeFile) continue;
-      const p = await files.localPath(r.resumeFile.key).catch(() => null);
-      if (p) return { path: p, source: "resume", exists: true, resumeSlug: r.slug, resumeName: r.name };
-    }
-  }
-  const explicit = profile.prefs.contact.resumePath?.trim();
-  if (explicit) return { path: explicit, source: "profile", exists: await onDisk(explicit) };
-  if (profile.resumeFile && files) {
-    const p = await files.localPath(profile.resumeFile.key).catch(() => null);
-    if (p) return { path: p, source: "profile", exists: true };
-  }
-  return { path: null, source: "none", exists: false };
+  resumes: readonly Resume[],
+  profile: Pick<Profile, "resumeFile">,
+): Promise<(file: StoredFile) => string | null> {
+  if (!files) return () => null;
+  const store = files;
+  const stored = [...resumes.map((r) => r.resumeFile), profile.resumeFile].filter((f): f is StoredFile => !!f);
+  const paths = new Map<string, string | null>(
+    await Promise.all(stored.map(async (f) => [f.key, await store.localPath(f.key).catch(() => null)] as const)),
+  );
+  return (f) => paths.get(f.key) ?? null;
+}
+
+/** core's attachment answer in the apply plan's shape (`exists` = something will be attached) */
+export function toApplyResume(a: ResumeAttachment): ApplyResume {
+  return {
+    path: a.path ?? null,
+    source: a.source,
+    exists: a.source !== "none",
+    resumeSlug: a.resumeSlug ?? null,
+    resumeName: a.resumeName ?? null,
+    resumeId: a.resumeId ?? null,
+    reason: a.reason ?? null,
+  };
+}
+
+/** The posting's recommended (winning) base résumé for this tenant, or null (single-résumé mode / unscored). */
+export async function recommendedResumeIdFor(repo: Repository, tenantId: string, postingId: string): Promise<string | null> {
+  const [m] = await repo.listMatchesForPostings(tenantId, [postingId]);
+  return m?.resumeId ?? null;
 }
 
 /**
@@ -159,7 +172,17 @@ export async function buildApplyPlan(
   const { [COVER_LETTER_ANSWER_KEY]: coverLetter, ...answers } = application?.answers ?? {};
   const applicant = mapContactToApplicant(profile.prefs.contact, answers);
   if (coverLetter?.trim()) applicant.coverLetter = coverLetter;
-  const resume = await resolveResume(profile, application, resumes, match?.resumeId ?? null, files);
+  // the one resolver the local agent's form_fill uses too (core), so the plan shows the file it attaches
+  const resume = toApplyResume(
+    resolveResumeAttachment({
+      application,
+      resumes,
+      profile,
+      recommendedResumeId: match?.resumeId ?? null,
+      fileExists: fileOnDisk,
+      storedPath: await storedPathsFor(files, resumes, profile),
+    }),
+  );
   // only an existing file is attached — a dangling path would fail the upload mid-form
   applicant.resumePath = resume.exists ? resume.path ?? undefined : undefined;
 
@@ -198,6 +221,11 @@ export interface ApplicationPatch {
   answers?: Record<string, string>;
   tailoredResumeUrl?: string | null;
   appliedVia?: string | null;
+  /**
+   * the base résumé this application uses. Omitted: an application that has none yet takes the
+   * posting's recommended (winning) résumé, so it remembers what it was scored and sent with.
+   * null clears it.
+   */
   baseResumeId?: string | null;
 }
 
@@ -228,6 +256,10 @@ export async function trackApplication(
     outcome: null,
   };
   const status = patch.status ? ApplicationStatus.parse(patch.status) : base.status;
+  const baseResumeId =
+    patch.baseResumeId !== undefined
+      ? patch.baseResumeId
+      : (base.baseResumeId ?? (await recommendedResumeIdFor(repo, tenantId, postingId)));
   const next: Application = {
     ...base,
     status,
@@ -237,7 +269,7 @@ export async function trackApplication(
     answers: patch.answers ? { ...base.answers, ...patch.answers } : base.answers,
     tailoredResumeUrl: patch.tailoredResumeUrl !== undefined ? patch.tailoredResumeUrl : base.tailoredResumeUrl,
     appliedVia: patch.appliedVia !== undefined ? patch.appliedVia : base.appliedVia,
-    baseResumeId: patch.baseResumeId !== undefined ? patch.baseResumeId : base.baseResumeId,
+    baseResumeId,
     submittedAt: status === "applied" && !base.submittedAt ? new Date() : base.submittedAt,
   };
   return repo.upsertApplication(next);
@@ -248,7 +280,14 @@ export async function trackApplication(
  * the profile), so tailoring role B never clobbers role A's attachment. Same layout as the
  * web's PDF route; the file name is a plain one because the ATS shows it to the recruiter.
  */
-export async function attachTailoredPdf(repo: Repository, tenantId: string, postingId: string, pdf: Uint8Array): Promise<string> {
+export async function attachTailoredPdf(
+  repo: Repository,
+  tenantId: string,
+  postingId: string,
+  pdf: Uint8Array,
+  /** the base résumé the PDF was tailored from (omitted: the application's, else the recommended one) */
+  opts: { baseResumeId?: string | null } = {},
+): Promise<string> {
   const profile = (await repo.getProfile(tenantId)) ?? blankProfile(tenantId);
   const who = candidateName(profile).replace(/[^\p{L}\p{N}]+/gu, "_").replace(/^_+|_+$/g, "");
   const dir = join(defaultDataDir(), "files", "tenants", tenantId, "tailored", postingId);
@@ -256,6 +295,10 @@ export async function attachTailoredPdf(repo: Repository, tenantId: string, post
   const path = join(dir, `${who ? `${who}_` : ""}Resume.pdf`);
   await writeFile(path, pdf, { mode: 0o600 });
   const app = await repo.getApplicationByPosting(tenantId, postingId);
-  await trackApplication(repo, tenantId, postingId, { tailoredResumeUrl: path, ...(app ? {} : { status: "drafting" }) });
+  await trackApplication(repo, tenantId, postingId, {
+    tailoredResumeUrl: path,
+    ...(app ? {} : { status: "drafting" }),
+    ...(opts.baseResumeId !== undefined ? { baseResumeId: opts.baseResumeId } : {}),
+  });
   return path;
 }

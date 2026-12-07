@@ -1,5 +1,5 @@
 import { notFound } from "next/navigation";
-import { getJob, JobNotFoundError, type JobDetail } from "@jobflow/service";
+import { getJob, JobNotFoundError, listResumes, type JobDetail } from "@jobflow/service";
 import { pageAuth } from "@/lib/auth";
 import { getRepo } from "@/lib/repo";
 import { getFileStore } from "@/lib/files";
@@ -16,13 +16,20 @@ export const dynamic = "force-dynamic";
 export default async function JobPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const auth = await pageAuth(`/jobs/${id}`);
+  const repo = await getRepo();
   let job: JobDetail;
   try {
-    job = await getJob(await getRepo(), getFileStore(), auth.tenantId, id);
+    job = await getJob(repo, getFileStore(), auth.tenantId, id);
   } catch (e) {
     if (e instanceof JobNotFoundError) notFound();
     throw e;
   }
+  // the apply panel's "applying with" choice: the caller's base résumés + the one already on the application
+  const [resumes, application] = await Promise.all([
+    listResumes(repo, auth.tenantId),
+    repo.getApplicationByPosting(auth.tenantId, job.card.id),
+  ]);
+  const resumeOptions = resumes.map((r) => ({ id: r.id, slug: r.slug, name: r.name, isDefault: r.isDefault }));
   return (
     <AppFrame
       title={job.card.title}
@@ -33,7 +40,7 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       }
       intro={<a href={`/company/${job.card.companyId}`}>{job.card.company}</a>}
     >
-      <JobView initial={JSON.parse(JSON.stringify(job))} />
+      <JobView initial={JSON.parse(JSON.stringify(job))} resumes={resumeOptions} chosenResumeId={application?.baseResumeId ?? null} />
     </AppFrame>
   );
 }

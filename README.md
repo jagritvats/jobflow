@@ -227,6 +227,9 @@ examples are in the [AI agents guide](docs/guides/ai-agents-mcp.md).
 | [Web app tour](docs/guides/web-app-tour.md) | Every page (Jobs, Job page, Search, Applications, Profile, Sources, Settings, onboarding, Tailor), themes, mobile |
 | [Daily workflow](docs/guides/daily-workflow.md) | The loop end to end, in the CLI and the web app: sync, triage, tailor, apply, follow up |
 | [Your résumé & profile](docs/guides/resume-and-profile.md) | Importing a résumé, the Evidence Bank, preferences, contact details |
+| [Several résumés](docs/guides/several-resumes.md) | One base résumé per track, each job scored by the best, honest advice on which to send, which file gets attached |
+| [Knowledge base](docs/guides/knowledge-base.md) | Long-form notes and wording rules that drafts draw on, without inventing anything |
+| [Feed size & filters](docs/guides/feed-size-and-filters.md) | How many cards a page loads, and the feed filters in the web app, the CLI and MCP |
 | [Search & discovery](docs/guides/search-and-discovery.md) | Live search, saved searches, presets, your own sources, freshness |
 | [Applying](docs/guides/apply.md) | Tailoring, the apply checklist, the form-filler's review gate, tracking, the local agent, the extension |
 | [The local agent](docs/guides/local-agent.md) | Optional: pre-fill from the web app and read logged-in sites in your own browser |

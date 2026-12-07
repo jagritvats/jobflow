@@ -1,12 +1,7 @@
 import { NextResponse } from "next/server";
-import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { z } from "zod";
-import { blankProfile } from "@jobflow/pipeline";
-import type { Application } from "@jobflow/core";
-import { candidateName, markdownToLatex } from "@jobflow/llm";
-import { defaultDataDir, ensurePrivateDir } from "@jobflow/db";
+import { markdownToLatex } from "@jobflow/llm";
+import { attachTailoredPdf } from "@jobflow/service";
 import { getRepo, ensureTenant } from "@/lib/repo";
 import { generateTailored } from "@/lib/tailor";
 import { compileLatex } from "@/lib/latex";
@@ -22,6 +17,8 @@ const Body = z.object({
   markdown: z.string().max(200_000).optional(), // or a Markdown résumé → typeset via the built-in template
   save: z.boolean().optional(), // also store the PDF + point this application's attachment at it
   force: z.boolean().optional(),
+  // the base résumé this PDF was tailored from — remembered on the application with it
+  baseResumeId: z.string().uuid().nullable().optional(),
 });
 
 /**
@@ -36,7 +33,7 @@ export async function POST(req: Request) {
   if (auth instanceof Response) return auth;
   const parsed = Body.safeParse(await req.json());
   if (!parsed.success) return NextResponse.json({ error: parsed.error.message }, { status: 400 });
-  const { postingId, save, force } = parsed.data;
+  const { postingId, save, force, baseResumeId } = parsed.data;
 
   let latex = parsed.data.latex ?? (parsed.data.markdown !== undefined ? markdownToLatex(parsed.data.markdown) : undefined);
   if (!latex) {
@@ -61,25 +58,10 @@ export async function POST(req: Request) {
     try {
       const repo = await getRepo();
       await ensureTenant(repo, auth.tenantId);
-      // the ATS shows the uploaded file's name to the recruiter — make it a normal one
-      const profile = (await repo.getProfile(auth.tenantId)) ?? blankProfile(auth.tenantId);
-      const who = candidateName(profile).replace(/[^\p{L}\p{N}]+/gu, "_").replace(/^_+|_+$/g, "");
-      // the caller's own dir under the data dir — never the source tree; a plain file name
-      // because the ATS shows it to the recruiter
-      const dir = join(defaultDataDir(), "files", "tenants", auth.tenantId, "tailored", postingId);
-      ensurePrivateDir(dir);
-      const path = join(dir, `${who ? `${who}_` : ""}Resume.pdf`);
-      await writeFile(path, result.pdf, { mode: 0o600 });
-      // attach to THIS application (not the global profile) so tailoring role B doesn't
-      // clobber role A's attachment; the agent prefers this over the base résumé.
-      const existing = await repo.getApplicationByPosting(auth.tenantId, postingId);
-      const app: Application = existing ?? {
-        id: randomUUID(), tenantId: auth.tenantId, postingId, status: "drafting",
-        appliedVia: null, tailoredResumeUrl: null, resumeVariant: null, answers: {},
-        submittedAt: null, nextAction: null, nextActionAt: null, outcome: null,
-      };
-      await repo.upsertApplication({ ...app, tailoredResumeUrl: path });
-      saved = path;
+      // the caller's own dir under the data dir, a plain file name (the ATS shows it to the
+      // recruiter), attached to THIS application so tailoring role B never clobbers role A's —
+      // and the base résumé it was tailored from is remembered with it
+      saved = await attachTailoredPdf(repo, auth.tenantId, postingId, result.pdf, baseResumeId !== undefined ? { baseResumeId } : {});
     } catch {
       /* best-effort; the PDF still streams back, and the header says it wasn't attached */
     }

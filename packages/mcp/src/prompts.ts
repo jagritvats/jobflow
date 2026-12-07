@@ -79,7 +79,7 @@ export function registerPrompts(server: McpServer, ctx: JobflowMcpContext, trans
         let baseResume: Resume | null = null;
         if (args.base_resume?.trim()) {
           baseResume = await resolveResumeVariant(repo, ctx.tenantId, args.base_resume);
-          if (!baseResume) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "Check available résumés in the jobflow://profile resource.");
+          if (!baseResume) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "See the user's base résumés with list_resumes.");
         } else if (resumes.length) {
           baseResume =
             (match?.resumeId ? resumes.find((r) => r.id === match.resumeId) : undefined) ??

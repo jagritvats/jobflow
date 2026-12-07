@@ -1210,6 +1210,7 @@
 :where([data-style="editorial"]) .match__tags,
 :where([data-style="editorial"]) .match__notes,
 :where([data-style="editorial"]) .match__flags,
+:where([data-style="editorial"]) .match__resume,
 :where([data-style="editorial"]) .match__skills {
   margin-top: 14px;
 }

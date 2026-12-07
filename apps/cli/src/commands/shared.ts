@@ -11,8 +11,10 @@ import {
   type Profile,
 } from "@jobflow/core";
 import { isOnboarded, listPresets, loadProfile, makeSearchQuery, profileReadiness } from "@jobflow/pipeline";
+import type { Repository } from "@jobflow/db";
+import { listResumes, resolveResumeVariant } from "@jobflow/service";
 import type { Ctx } from "../context.js";
-import { CliError, EXIT, needsSetup, usage } from "../errors.js";
+import { CliError, EXIT, needsSetup, notFound, usage } from "../errors.js";
 import type { Out } from "../output.js";
 
 /** "a, b;c" → ["a","b","c"] */
@@ -138,6 +140,33 @@ export async function requireProfile(ctx: Ctx): Promise<Profile> {
   const p = await profileOf(ctx);
   if (!isOnboarded(p)) throw needsSetup("You haven't set up your profile yet.", "Run `jobflow init` (or `jobflow init --sample` to try the fictional demo persona).");
   return p;
+}
+
+/**
+ * `--resume <slug>` → the base résumé's id (and slug, for messages), or exit 3 listing the
+ * slugs you have. Undefined in → undefined out, so an omitted flag keeps the service default
+ * (the job's recommended résumé).
+ */
+export async function baseResumeOption(ctx: Ctx, slug: string | undefined): Promise<{ id: string; slug: string; name: string } | undefined> {
+  if (slug == null || !slug.trim()) return undefined;
+  const repo = await ctx.repo();
+  const r = await resolveResumeVariant(repo, ctx.tenantId, slug.trim());
+  if (r) return { id: r.id, slug: r.slug, name: r.name };
+  const all = await listResumes(repo, ctx.tenantId);
+  throw notFound(
+    `No base résumé matches "${slug}".`,
+    all.length ? `Your base résumés: ${all.map((x) => x.slug).join(", ")}` : "Add one first: jobflow resumes add ./resume.pdf --as backend",
+  );
+}
+
+/**
+ * How many postings are ranked for you in all — a COUNT, not `listMatches(…, 1000).length`
+ * (which capped at 1,000 and loaded every row). `countFreshMatches` since the epoch with no
+ * score floor applies the same feed filter `listMatches` does (rule-passing, active,
+ * canonical, not archived by you).
+ */
+export async function rankedCount(repo: Repository, tenantId: string): Promise<number> {
+  return (await repo.countFreshMatches(tenantId, new Date(0), 0, 101)).newMatches;
 }
 
 export function fullName(p: Profile): string {

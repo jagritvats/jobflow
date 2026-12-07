@@ -1,9 +1,8 @@
-import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { Command } from "commander";
 import type { KnowledgeDoc } from "@jobflow/core";
-import { draftKnowledge } from "@jobflow/service";
+import { deleteKnowledgeDoc, importKnowledgeDocs, listKnowledgeDocs, previewKnowledge, updateKnowledgeDoc } from "@jobflow/service";
 import type { Ctx } from "../context.js";
 import { CliError, EXIT, notFound, usage } from "../errors.js";
 import { resolvePosting } from "../refs.js";
@@ -13,6 +12,9 @@ import { csv } from "./shared.js";
  * The knowledge base: your long-form notes (the full experience story, projects, research,
  * an answer bank) and your wording rules. Every draft gets the parts relevant to its job,
  * and tailoring may bring that work into the résumé, always as your own material (invariant #3).
+ * Parsing (front matter, titles) and the import-updates-in-place rule live in the service
+ * (`importKnowledgeDocs`, core `parseKnowledgeMarkdown`), so the CLI and the web import alike;
+ * the CLI only reads the files off disk.
  */
 export function register(program: Command, ctx: Ctx): void {
   const kb = program.command("kb").description("your knowledge base: long-form notes + wording rules every draft can draw on");
@@ -61,29 +63,14 @@ export function register(program: Command, ctx: Ctx): void {
     .option("--off", "import without using them in drafts yet")
     .option("--tags <list>", "tags to add, comma-separated")
     .action(async (paths: string[], o: { rules?: boolean; off?: boolean; tags?: string }) => {
-      const files = paths.flatMap((p) => expand(ctx, p));
+      const files = paths.flatMap((p) => expand(ctx, p)).map((f) => ({ name: basename(f), text: readFileSync(f, "utf8") }));
       if (!files.length) throw usage("No .md or .txt files found there.");
-      const repo = await ctx.repo();
-      const existing = await repo.listKnowledge(ctx.tenantId);
-      const out: Array<{ title: string; action: "added" | "updated" }> = [];
-      for (const f of files) {
-        const parsed = parseDoc(readFileSync(f, "utf8"), basename(f, extname(f)));
-        const sourceKey = `file:${basename(f, extname(f)).toLowerCase()}`;
-        const prev = existing.find((d) => d.sourceKey === sourceKey);
-        const doc: KnowledgeDoc = {
-          id: prev?.id ?? randomUUID(),
-          tenantId: ctx.tenantId,
-          title: parsed.title,
-          body: parsed.body,
-          tags: [...new Set([...parsed.tags, ...csv(o.tags)])],
-          kind: o.rules ? "rules" : parsed.kind,
-          enabled: o.off ? false : parsed.enabled,
-          sourceKey,
-          updatedAt: new Date(),
-        };
-        await repo.saveKnowledge(doc);
-        out.push({ title: doc.title, action: prev ? "updated" : "added" });
-      }
+      const tags = csv(o.tags);
+      const out = await importKnowledgeDocs(await ctx.repo(), ctx.tenantId, files, {
+        ...(o.rules ? { rules: true } : {}),
+        ...(o.off ? { off: true } : {}),
+        ...(tags.length ? { tags } : {}),
+      });
       ctx.out.emit({ ok: true, imported: out }, () => {
         for (const r of out) ctx.out.line(`  ${r.action === "added" ? ctx.out.green("+") : ctx.out.yellow("~")} ${r.title}`);
         ctx.out.ok(`${out.filter((r) => r.action === "added").length} added, ${out.filter((r) => r.action === "updated").length} updated`);
@@ -97,7 +84,7 @@ export function register(program: Command, ctx: Ctx): void {
       .argument("<ref>")
       .action(async (ref: string) => {
         const d = pick(await list(ctx), ref);
-        await (await ctx.repo()).saveKnowledge({ ...d, enabled, updatedAt: new Date() });
+        await updateKnowledgeDoc(await ctx.repo(), ctx.tenantId, d.id, { enabled });
         ctx.out.emit({ ok: true, id: d.id, enabled }, () => ctx.out.ok(`"${d.title}" ${enabled ? "is used in drafts" : "is kept but not used"}`));
       });
   }
@@ -109,7 +96,7 @@ export function register(program: Command, ctx: Ctx): void {
     .action(async (ref: string, o: { notes?: boolean }) => {
       const d = pick(await list(ctx), ref);
       const kind = o.notes ? "notes" : "rules";
-      await (await ctx.repo()).saveKnowledge({ ...d, kind, updatedAt: new Date() });
+      await updateKnowledgeDoc(await ctx.repo(), ctx.tenantId, d.id, { kind });
       ctx.out.emit({ ok: true, id: d.id, kind }, () => ctx.out.ok(`"${d.title}" is now ${kind}`));
     });
 
@@ -119,7 +106,7 @@ export function register(program: Command, ctx: Ctx): void {
     .argument("<ref>")
     .action(async (ref: string) => {
       const d = pick(await list(ctx), ref);
-      await (await ctx.repo()).deleteKnowledge(ctx.tenantId, d.id);
+      await deleteKnowledgeDoc(await ctx.repo(), ctx.tenantId, d.id);
       ctx.out.emit({ ok: true, removed: d.id }, () => ctx.out.ok(`Removed "${d.title}"`));
     });
 
@@ -127,21 +114,22 @@ export function register(program: Command, ctx: Ctx): void {
     .description("show what a draft for this job gets from your knowledge base")
     .argument("<job>", "a job ref (#N from the last listing, or an id)")
     .action(async (ref: string) => {
-      const { posting } = await resolvePosting(ctx, ref);
-      const sel = draftKnowledge(await list(ctx), posting, "");
+      const { posting: p } = await resolvePosting(ctx, ref);
+      const sel = await previewKnowledge(await ctx.repo(), ctx.tenantId, p.id);
       ctx.out.emit(sel, () => {
-        ctx.out.line(`${ctx.out.bold(posting.title)} ${ctx.out.dim(`@ ${posting.companyName}`)}`);
+        ctx.out.line(`${ctx.out.bold(sel.posting.title)} ${ctx.out.dim(`@ ${sel.posting.companyName}`)}`);
         ctx.out.line(`rules: ${sel.rules.map((d) => d.title).join(", ") || ctx.out.dim("none")}`);
         if (sel.skippedRules.length) ctx.out.warn(`left out (rules over 6,000 chars in all): ${sel.skippedRules.join(", ")} — shorten or merge them`);
         const chars = sel.chunks.reduce((n, c) => n + c.text.length, 0);
         ctx.out.line(`notes: ${sel.chunks.length} chunk(s), ${chars.toLocaleString()} chars`);
         for (const c of sel.chunks) ctx.out.line(`  · ${c.title}${c.heading ? ` › ${c.heading}` : ""} ${ctx.out.dim(`— ${c.text.replace(/\s+/g, " ").slice(0, 90)}…`)}`);
+        if (!sel.rules.length && !sel.chunks.length) ctx.out.hint("Nothing from your knowledge base reaches this job's drafts. Import notes: jobflow kb import ./notes");
       });
     });
 }
 
 async function list(ctx: Ctx): Promise<KnowledgeDoc[]> {
-  return (await ctx.repo()).listKnowledge(ctx.tenantId);
+  return listKnowledgeDocs(await ctx.repo(), ctx.tenantId);
 }
 
 function expand(ctx: Ctx, p: string): string[] {
@@ -159,39 +147,6 @@ function expand(ctx: Ctx, p: string): string[] {
       .map((f) => join(abs, f));
   }
   return [abs];
-}
-
-/**
- * A Markdown doc with optional front matter (`title`, `tags`, `kind: rules`, `enabled: false`).
- * Without a title, the first `# heading` or the file name is used.
- */
-export function parseDoc(raw: string, fallbackTitle: string): { title: string; body: string; tags: string[]; kind: "notes" | "rules"; enabled: boolean } {
-  let body = raw.replace(/^﻿/, "").replace(/\r\n/g, "\n");
-  const meta: Record<string, string> = {};
-  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(body);
-  if (fm) {
-    for (const line of (fm[1] ?? "").split("\n")) {
-      const m = /^([A-Za-z_]+):\s*(.*)$/.exec(line.trim());
-      if (m) meta[m[1]!.toLowerCase()] = m[2]!.trim().replace(/^["']|["']$/g, "");
-    }
-    body = body.slice(fm[0].length);
-  }
-  let title = meta.title ?? "";
-  if (!title) {
-    const h = /^#\s+(.+)\n?/.exec(body.trimStart());
-    if (h) {
-      title = h[1]!.trim();
-      body = body.trimStart().slice(h[0].length);
-    }
-  }
-  const tags = csv((meta.tags ?? "").replace(/^\[|\]$/g, ""));
-  return {
-    title: title || fallbackTitle,
-    body: body.trim(),
-    tags,
-    kind: meta.kind === "rules" ? "rules" : "notes",
-    enabled: !/^(false|no|off|0)$/i.test(meta.enabled ?? ""),
-  };
 }
 
 function pick(items: KnowledgeDoc[], ref: string): KnowledgeDoc {

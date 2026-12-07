@@ -247,7 +247,7 @@ export function TailorView({
     const res = await fetch("/api/resume/pdf", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ postingId: posting.id, save, ...source }),
+      body: JSON.stringify({ postingId: posting.id, save, ...source, ...(save && selectedBase ? { baseResumeId: selectedBase.id } : {}) }),
       signal,
     });
     if (res.headers.get("content-type")?.includes("application/pdf")) {
@@ -326,7 +326,8 @@ export function TailorView({
         const res = await fetch("/api/applications", {
           method: "PATCH",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ postingId: posting.id, answers, resumeVariant: variant, status: "drafting" }),
+          // the base résumé these drafts came from is the one this application goes out with
+          body: JSON.stringify({ postingId: posting.id, answers, resumeVariant: variant, status: "drafting", ...(selectedBase ? { baseResumeId: selectedBase.id } : {}) }),
           signal,
         });
         const parts = [`${Object.keys(answers).length - (letter ? 1 : 0)} answer(s)`, letter ? "the cover letter" : "", `the “${variant.replace("_", "/")}” variant`].filter(Boolean);

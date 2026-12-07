@@ -2,7 +2,7 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z, ZodError } from "zod";
 import type { SourceAdapter } from "@jobflow/adapters";
-import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, diversifyByCompany, diversifyKey, scorePosting, type Posting, type SyncProgress } from "@jobflow/core";
+import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, ResumeAdviceAction, diversifyByCompany, diversifyKey, scorePosting, type Posting, type SyncProgress } from "@jobflow/core";
 import type { FileStore, Repository } from "@jobflow/db";
 import { ProviderError, isOfflineProvider, redactSecrets } from "@jobflow/llm";
 import { isOnboarded, loadProfile, pollAll, type PollListener, type PollStats } from "@jobflow/pipeline";
@@ -19,8 +19,10 @@ import {
   generateTailored,
   getFeed,
   getJob,
+  listKnowledgeDocs,
   listResumes,
   listSearches,
+  previewKnowledge,
   listTailored,
   rankTenant,
   resolveResumeVariant,
@@ -171,9 +173,25 @@ const RecommendedResumeOut = z.object({
   id: z.string(),
   slug: z.string(),
   name: z.string(),
-  action: z.enum(["use_as_is", "tailor", "gap"]),
+  action: ResumeAdviceAction.describe("use_as_is | tailor | gap | close_call (the top two résumés are within a few points)"),
   summary: z.string(),
 });
+
+/** which résumé file the form-filler would attach — and, when none, the resolver's reason */
+const AttachOut = {
+  source: z.string().describe("tailored = this role's tailored PDF; resume = a base résumé's file; profile = the profile's résumé file; none = nothing to attach"),
+  exists: z.boolean(),
+  resumeSlug: z.string().nullable().optional(),
+  resumeName: z.string().nullable().optional(),
+  reason: z.string().nullable().optional().describe("why nothing can be attached (source none), e.g. a base résumé with text but no file"),
+};
+
+/** the resolver's reason (core `resolveResumeAttachment`), read defensively: only a "none" result carries one */
+function attachReason(r: { source: string }): string | null {
+  if (r.source !== "none") return null;
+  const reason = "reason" in r ? (r as { reason?: unknown }).reason : undefined;
+  return typeof reason === "string" && reason.trim() ? reason : null;
+}
 
 const ResumeLintOut = z.object({
   words: z.number(),
@@ -214,13 +232,7 @@ const JobDetailOut = {
       missing: z.array(z.object({ gap: z.string(), fix: z.string() })),
       willFill: z.array(z.string()),
       leftForYou: z.array(z.string()),
-      resume: z.object({
-        source: z.string(),
-        fileName: z.string().nullable(),
-        exists: z.boolean(),
-        resumeSlug: z.string().nullable().optional(),
-        resumeName: z.string().nullable().optional(),
-      }),
+      resume: z.object({ ...AttachOut, fileName: z.string().nullable() }),
       recommendedResume: RecommendedResumeOut.nullable(),
       coverLetter: z.boolean(),
       savedAnswers: z.number(),
@@ -301,7 +313,7 @@ export async function jobDetail(
       missing,
       willFill: d.apply.willFill,
       leftForYou: d.apply.leftForYou,
-      resume: d.apply.resume,
+      resume: { ...d.apply.resume, reason: attachReason(d.apply.resume) },
       recommendedResume: d.apply.recommendedResume,
       coverLetter: d.apply.coverLetter,
       savedAnswers: d.apply.answers,
@@ -381,6 +393,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
         "Scores are 0–100 against the user's profile; cite the redFlags/fit notes honestly, and label estimated pay as an estimate.",
         "JobFlow never submits applications and no tool fills a form: prepare_application returns a dry-run plan, and the user runs `jobflow apply <id> --fill` and reviews and sends the form themselves.",
         "Anything you write for the user must rest on their own material (use draft_document, or the tailor_application prompt if you write it yourself) — rephrase, reorder, trim; never invent.",
+        "list_resumes shows the user's base résumés (each job is scored against all of them; a close_call means two are about equal); list_knowledge shows what knowledge-base notes and wording rules a draft can draw on.",
       ].join("\n"),
     },
   );
@@ -649,7 +662,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
           const lines = [
             jobLines(j),
             j.bestResume
-              ? `Best résumé: ${j.bestResume.slug} · ${j.bestResume.score}${bestOthers.length ? ` (${bestOthers.join(", ")})` : ""}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`
+              ? `${j.bestResume.action === "close_call" && j.bestResume.runnerUp ? `Close call between résumés: ${j.bestResume.slug} or ${j.bestResume.runnerUp.slug} — either is a fair pick. Best résumé` : "Best résumé"}: ${j.bestResume.slug} · ${j.bestResume.score}${bestOthers.length ? ` (${bestOthers.join(", ")})` : ""}${j.bestResume.advice ? ` — ${j.bestResume.advice}` : ""}`
               : apply?.recommendedResume
                 ? `Recommended résumé: ${apply.recommendedResume.slug} (${apply.recommendedResume.action}) — ${apply.recommendedResume.summary}`
                 : null,
@@ -756,6 +769,139 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
       ),
   );
 
+  // ── the user's material: base résumés + knowledge base (what drafts may draw on, invariant #3) ──
+  server.registerTool(
+    "list_resumes",
+    {
+      title: "The user's base résumés",
+      description:
+        "The user's base résumés (e.g. backend, ai, platform): every job is scored against each and ranked by the best, and list_jobs / get_job show the winner and a close_call when two are within a few points. " +
+        "Returns each one's label, slug, whether it is the default, whether it has a file the form-filler can attach (PDF/Word upload), and how many skills it lists. Pass a slug as `resume` to prepare_application or `base_resume` to draft_document. No résumé text here (that is in the jobflow://profile resource).",
+      inputSchema: {},
+      outputSchema: {
+        resumes: z.array(
+          z.object({
+            slug: z.string(),
+            label: z.string(),
+            category: z.string(),
+            isDefault: z.boolean(),
+            hasFile: z.boolean().describe("an uploaded file the form-filler can attach; false = text/LaTeX only (tailor --pdf makes one)"),
+            fileName: z.string().nullable(),
+            hasLatex: z.boolean(),
+            skillsCount: z.number(),
+            words: z.number(),
+            pageFit: z.enum(["short", "ok", "long"]),
+          }),
+        ),
+      },
+      annotations: { title: "List base résumés", ...READ_ONLY },
+    },
+    () =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          const all = await listResumes(repo, tenantId);
+          const resumes = all.map((r) => {
+            const s = summarizeResume(r);
+            return {
+              slug: s.slug,
+              label: s.name,
+              category: s.category,
+              isDefault: s.isDefault,
+              hasFile: !!r.resumeFile,
+              fileName: r.resumeFile?.filename ?? null,
+              hasLatex: s.hasLatex,
+              skillsCount: s.skills.length,
+              words: s.words,
+              pageFit: s.pageFit,
+            };
+          });
+          const text = resumes.length
+            ? [
+                `${resumes.length} base résumé(s) — each job is scored against all of them:`,
+                ...resumes.map(
+                  (r) => `- ${r.slug}: ${r.label}${r.isDefault ? " (default)" : ""} · ${r.category} · ${r.skillsCount} skills · ${r.hasFile ? `file: ${r.fileName}` : "no file to attach"}${r.hasLatex ? " · LaTeX" : ""}`,
+                ),
+              ].join("\n")
+            : "No base résumés yet — jobs are scored against the profile's résumé. The user adds one with `jobflow resumes add <file> --as <slug>` (or Profile › Résumés in the web app).";
+          return ok(text, { resumes });
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "list_knowledge",
+    {
+      title: "The user's knowledge base",
+      description:
+        "What grounding material exists beyond the résumé and Evidence Bank: the user's knowledge-base documents — long-form notes (projects, the full experience story, an answer bank) and wording rules. Titles, kind (notes | rules), on/off and size only — no bodies. " +
+        "Drafts get the enabled rules whole and the notes chunks most relevant to the job; with `id`, also shows which ones a draft for that job would get. Tailoring may swap knowledge-base work in for weaker lines, never invent it.",
+      inputSchema: { id: z.string().optional().describe("a posting id or unique prefix: also show what a draft for this job would draw on") },
+      outputSchema: {
+        docs: z.array(
+          z.object({
+            id: z.string(),
+            title: z.string(),
+            kind: z.enum(["notes", "rules"]).describe("notes = material a draft may draw on; rules = wording rules every draft follows (never quoted)"),
+            enabled: z.boolean().describe("false = kept but not used in drafts"),
+            tags: z.array(z.string()),
+            chars: z.number(),
+          }),
+        ),
+        forJob: z
+          .object({
+            posting: z.object({ id: z.string(), title: z.string(), company: z.string() }),
+            rules: z.array(z.string()).describe("titles of the rules documents applied"),
+            notes: z.array(z.object({ title: z.string(), heading: z.string().nullable(), chars: z.number() })).describe("the notes chunks selected for this job"),
+            skippedRules: z.array(z.string()).describe("rules left out because the rules ran over the size budget"),
+          })
+          .nullable(),
+      },
+      annotations: { title: "List knowledge base", ...READ_ONLY },
+    },
+    (args) =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          const all = await listKnowledgeDocs(repo, tenantId);
+          const docs = all.map((d) => ({ id: d.id, title: d.title, kind: d.kind, enabled: d.enabled, tags: d.tags, chars: d.body.length }));
+          let forJob: {
+            posting: { id: string; title: string; company: string };
+            rules: string[];
+            notes: Array<{ title: string; heading: string | null; chars: number }>;
+            skippedRules: string[];
+          } | null = null;
+          if (args.id?.trim()) {
+            // read-only: a search result isn't saved — preview needs a stored posting
+            const { posting, transient: isTransient } = await findPosting(repo, tenantId, transient, args.id);
+            if (isTransient) throw new ToolError("That is a search result, not in the corpus yet.", `Save it first (track_application {"id":"${posting.id}"}), then ask again.`);
+            const sel = await previewKnowledge(repo, tenantId, posting.id);
+            forJob = {
+              posting: { id: sel.posting.id, title: sel.posting.title, company: sel.posting.companyName },
+              rules: sel.rules.map((d) => d.title),
+              notes: sel.chunks.map((c) => ({ title: c.title, heading: c.heading || null, chars: c.text.length })),
+              skippedRules: sel.skippedRules,
+            };
+          }
+          const on = docs.filter((d) => d.enabled);
+          const lines = docs.length
+            ? [
+                `${docs.length} document(s), ${on.length} used in drafts (${on.filter((d) => d.kind === "rules").length} rules):`,
+                ...docs.map((d) => `- ${d.title} · ${d.kind}${d.enabled ? "" : " · off"} · ${d.chars.toLocaleString()} chars${d.tags.length ? ` · ${d.tags.join(", ")}` : ""}`),
+              ]
+            : ["The knowledge base is empty — drafts rest on the base résumé, Evidence Bank and declared skills only. The user imports notes with `jobflow kb import ./notes`."];
+          if (forJob) {
+            lines.push(
+              "",
+              `For ${forJob.posting.title} · ${forJob.posting.company}:`,
+              `  rules: ${forJob.rules.join(", ") || "none"}`,
+              `  notes: ${forJob.notes.length ? forJob.notes.map((n) => `${n.title}${n.heading ? ` › ${n.heading}` : ""}`).join("; ") : "none relevant"}`,
+            );
+            if (forJob.skippedRules.length) lines.push(`  left out (rules over the size budget): ${forJob.skippedRules.join(", ")}`);
+          }
+          return ok(lines.join("\n"), { docs, forJob });
+        }),
+      ),
+  );
+
   // ── tracker ──
   server.registerTool(
     "track_application",
@@ -835,20 +981,18 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
       title: "Plan an application (dry run)",
       description:
         "The apply plan for one posting, as a dry run: the form URL, which fields would be filled with which of the user's stored values, which résumé file would be attached, saved answers and cover letter, and what's missing (with the fix). " +
-        "Nothing is opened, filled or sent. To pre-fill the form, the user runs the returned `jobflow apply <id> --fill` themselves; it stops at the review screen. JobFlow never submits.",
-      inputSchema: { id: z.string().describe("posting id or unique prefix") },
+        "Nothing is opened, filled or sent. To pre-fill the form, the user runs the returned `jobflow apply <id> --fill` themselves; it stops at the review screen. JobFlow never submits. " +
+        "By default the file attached is the base résumé that scored best for the job (see list_resumes); pass `resume` (a slug) to use another one — that choice is saved on the application so `jobflow apply --fill` attaches the same file. When nothing can be attached, `resume.reason` says why.",
+      inputSchema: {
+        id: z.string().describe("posting id or unique prefix"),
+        resume: z.string().optional().describe("base résumé slug (from list_resumes) to attach; default: the one that scored best for this job"),
+      },
       outputSchema: {
         posting: z.object({ id: z.string(), title: z.string(), company: z.string() }),
         applyUrl: z.string().nullable(),
         ready: z.boolean(),
         missing: z.array(z.object({ gap: z.string(), fix: z.string() })),
-        resume: z.object({
-          path: z.string().nullable(),
-          source: z.string(),
-          exists: z.boolean(),
-          resumeSlug: z.string().nullable().optional(),
-          resumeName: z.string().nullable().optional(),
-        }),
+        resume: z.object({ ...AttachOut, path: z.string().nullable() }),
         recommendedResume: RecommendedResumeOut.nullable(),
         coverLetter: z.boolean(),
         fields: z.array(z.object({ field: z.string(), value: z.string(), isFile: z.boolean() })).describe("what the form-filler would type, where"),
@@ -864,8 +1008,20 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
     (args) =>
       guard(() =>
         ctx.withRepo(async (repo) => {
+          let chosen: { id: string; slug: string } | null = null;
+          if (args.resume?.trim()) {
+            const found = await resolveResumeVariant(repo, tenantId, args.resume.trim());
+            if (!found) {
+              const all = await listResumes(repo, tenantId);
+              throw new ToolError(`No base résumé matches "${args.resume}".`, all.length ? `The user's base résumés: ${all.map((r) => r.slug).join(", ")} (list_resumes).` : "The user has no base résumés yet (`jobflow resumes add <file> --as <slug>`).");
+            }
+            chosen = { id: found.id, slug: found.slug };
+          }
           const { posting, kept } = await keepResolved(repo, tenantId, transient, args.id);
+          // the choice is recorded on the application, so the plan, `jobflow apply --fill` and the local agent agree
+          if (chosen) await trackApplication(repo, tenantId, posting.id, { baseResumeId: chosen.id });
           const ap = await buildApplyPlan(repo, ctx.files, tenantId, posting.id);
+          const reason = attachReason(ap.resume);
           const id = posting.id;
           const missing = ap.missing.map((m) => ({ gap: m, fix: (FIX[m] ?? m).replace("<id>", id) }));
           const commands = { fill: `jobflow apply ${id} --fill`, open: `jobflow apply ${id} --open`, markApplied: `jobflow track status ${id} applied` };
@@ -874,7 +1030,14 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             applyUrl: ap.applyUrl,
             ready: missing.length === 0,
             missing,
-            resume: ap.resume,
+            resume: {
+              path: ap.resume.path,
+              source: ap.resume.source,
+              exists: ap.resume.exists,
+              resumeSlug: ap.resume.resumeSlug ?? null,
+              resumeName: ap.resume.resumeName ?? null,
+              reason,
+            },
             recommendedResume: ap.recommendedResume,
             coverLetter: ap.coverLetter,
             fields: (ap.plan?.fields ?? []).map((f) => ({ field: f.field, value: f.value, isFile: f.isFile })),
@@ -894,7 +1057,8 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
           const lines = [
             `Apply plan (dry run) · ${posting.title} · ${posting.companyName}`,
             `Form: ${ap.applyUrl ?? "no apply link"}`,
-            `Résumé: ${ap.resume.path ? `${ap.resume.path} (${resumeSourceLabel})${ap.resume.exists ? "" : " — FILE NOT FOUND"}` : "none to attach"}`,
+            `Résumé: ${ap.resume.path && !reason ? `${ap.resume.path} (${resumeSourceLabel})${ap.resume.exists ? "" : " — FILE NOT FOUND"}` : `none to attach${reason ? ` — ${reason}` : ""}`}`,
+            ...(chosen ? [`(Saved "${chosen.slug}" as this application's résumé.)`] : []),
             ...(ap.recommendedResume
               ? [`Recommended résumé: ${ap.recommendedResume.slug} (${ap.recommendedResume.action}) — ${ap.recommendedResume.summary}`]
               : []),
@@ -919,7 +1083,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
     {
       title: "Draft a grounded résumé / letter / answer",
       description:
-        "Draft with JobFlow's own generators and the user's configured model, grounded ONLY in the user's base résumé, Evidence Bank and declared skills (rephrased, reordered, trimmed — never extended). " +
+        "Draft with JobFlow's own generators and the user's configured model, grounded ONLY in the user's base résumé, Evidence Bank, knowledge base (list_knowledge) and declared skills (rephrased, reordered, trimmed — never extended; a tailor may swap their own knowledge-base / evidence work in for weaker lines, never invent it). " +
         "kinds: resume (3 bullet variants + ATS keyword coverage), resume_md, resume_latex, cover_letter, why_here, interesting_problem, about_blurb, answer (needs `question`). " +
         "With no model configured, résumés come back as deterministic built-in templates labelled `builtin`, and prose kinds return an error saying a model is needed. Drafts are cached until their inputs change.",
       inputSchema: {
@@ -971,7 +1135,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
           const { posting, kept } = await keepResolved(repo, tenantId, transient, args.id);
           if (args.base_resume?.trim()) {
             const found = await resolveResumeVariant(repo, tenantId, args.base_resume);
-            if (!found) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "Check available résumés in the jobflow://profile resource.");
+            if (!found) throw new ToolError(`No base résumé matches "${args.base_resume}".`, "See the user's base résumés with list_resumes.");
           }
           const d = await generateTailored(repo, tenantId, {
             postingId: posting.id,
@@ -1107,8 +1271,10 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             onUpdate: notify,
             sync: (r, hooks) => poll(r, { full: args.full, log: () => {}, ...hooks }),
           });
-          const matches = ranked ? (await repo.listMatches(tenantId, 1000)).length : 0;
-          const active = (await repo.listActivePostings()).length;
+          // counts, not loads: `listMatches(…, 1000).length` capped at 1,000 and deserialised every row.
+          // countFreshMatches since the epoch with no floor = every match the feed would list.
+          const matches = ranked ? (await repo.countFreshMatches(tenantId, new Date(0), 0, 101)).newMatches : 0;
+          const active = await repo.countActivePostings();
           const seconds = Math.round(run.timing.elapsedMs / 1000);
           const feeds = Object.entries(stats?.feeds ?? {}).filter(([, k]) => k > 0);
           const errors = run.errors.map((e) => redactSecrets(`${e.source}: ${e.message}`));

@@ -14,7 +14,8 @@ import { canonicalStack, isDomainSkill, skillText, transfer } from "./stack.js";
  * keeping global constraints (salary floor, location, seniority, contact) on the profile.
  * The best-scoring résumé wins the rank; honest advice tells the user whether to apply
  * with that PDF immediately (`use_as_is`), pull in known skills from another résumé /
- * Evidence Bank / Knowledge Base (`tailor`), or expect a genuine skill gap (`gap`).
+ * Evidence Bank / Knowledge Base (`tailor`), expect a genuine skill gap (`gap`), or pick
+ * between two résumés that score within a couple of points (`close_call`).
  */
 
 const CATEGORY_ARCHETYPES: Readonly<Record<ResumeCategory, readonly RoleArchetype[]>> = {
@@ -72,7 +73,14 @@ export function projectProfileForResume(profile: Profile, resume: Resume): Profi
   };
 }
 
-// ── close-call stage/source tie-breaking (≤ 2 points only; never overrides a real win) ──
+/**
+ * Two résumés within this many points are a close call: the scorer may break the tie on
+ * stage/source affinity, and the advice says either would do (`close_call`). ONE constant
+ * so the ranking and the advice can't disagree about what "close" means.
+ */
+export const RESUME_CLOSE_CALL_POINTS = 2;
+
+// ── close-call stage/source tie-breaking (within RESUME_CLOSE_CALL_POINTS only; never overrides a real win) ──
 
 const STARTUP_SOURCES = new Set(["wellfound", "yc", "consider", "getro", "hn_whoishiring", "peerlist"]);
 const ENTERPRISE_SOURCES = new Set(["naukri", "workday", "eightfold", "oracle", "jibe", "amazon"]);
@@ -121,8 +129,8 @@ export function scorePostingMulti(
   const prefCat = preferredCategoryFor(posting);
   scored.sort((a, b) => {
     const diff = b.scored.score - a.scored.score;
-    // Only apply stage/source affinity tie-breaking on genuine close calls (≤ 2 points)
-    if (Math.abs(diff) <= 2 && prefCat) {
+    // Only apply stage/source affinity tie-breaking on genuine close calls
+    if (Math.abs(diff) <= RESUME_CLOSE_CALL_POINTS && prefCat) {
       const aMatch = a.resume.category === prefCat || a.resume.slug === prefCat ? 1 : 0;
       const bMatch = b.resume.category === prefCat || b.resume.slug === prefCat ? 1 : 0;
       if (aMatch !== bMatch) return bMatch - aMatch;
@@ -151,9 +159,12 @@ export function scorePostingMulti(
  * 15,000+ postings.
  */
 export interface CandidateSkillIndex {
-  /** canonical skill -> where it exists outside a given résumé */
+  /** canonical skills each résumé shows (its declared skills + what its text names) */
   byResumeId: Map<string, Set<string>>;
-  /** skills found in Evidence Bank + enabled Knowledge Base notes */
+  /**
+   * skills the candidate shows OUTSIDE any résumé: Evidence Bank, enabled Knowledge Base notes,
+   * and the profile's declared skills. Tailoring may pull these in (invariant #3).
+   */
   evidenceAndKb: Set<string>;
 }
 
@@ -161,13 +172,15 @@ export function buildCandidateSkillIndex(
   resumes: readonly Resume[],
   evidence: readonly Pick<Evidence, "headline" | "detail" | "tags">[],
   kbDocs: readonly Pick<KnowledgeDoc, "title" | "body" | "tags" | "kind" | "enabled">[],
+  /** the profile's declared skills (`prefs.stackProfile`) — the candidate's own claim, so material too */
+  declaredSkills: readonly string[] = [],
 ): CandidateSkillIndex {
   const byResumeId = new Map<string, Set<string>>();
   for (const r of resumes) {
     const extracted = r.resumeText ? [...skillsInText(r.resumeText)] : [];
     byResumeId.set(r.id, new Set(canonicalStack([...r.skills, ...extracted])));
   }
-  const extraRaw: string[] = [];
+  const extraRaw: string[] = [...declaredSkills];
   for (const e of evidence) {
     extraRaw.push(...(e.tags ?? []), ...skillsInText(`${e.headline} ${e.detail}`));
   }
@@ -179,11 +192,16 @@ export function buildCandidateSkillIndex(
 }
 
 /**
- * Honest application advice for one job:
- *   - `use_as_is`: winning résumé already covers the JD's core skills — apply now.
- *   - `tailor`:    winning résumé omits JD skills you genuinely have in another résumé,
- *                  Evidence Bank or KB — tailoring can pull them in honestly (invariant #3).
- *   - `gap`:       JD asks for skills absent from all your material — tailoring won't invent them.
+ * Honest application advice for one job, in precedence order:
+ *   1. `gap`:        the JD has must-have skills that NO material shows (no résumé, Evidence
+ *                    Bank, Knowledge Base or declared skill) — tailoring won't invent them
+ *                    (invariant #3). What tailoring COULD add is still named in the summary.
+ *   2. `tailor`:     the best résumé omits JD skills the candidate shows elsewhere (another
+ *                    résumé, Evidence Bank, KB, declared skills) — tailoring pulls them in honestly.
+ *   3. `close_call`: the runner-up résumé scores within `RESUME_CLOSE_CALL_POINTS` — either would
+ *                    do; both are named so the person can pick.
+ *   4. `use_as_is`:  the best résumé already covers the JD's core skills — apply now.
+ * Advice only: it never changes a score or hides a job (invariant #4).
  */
 export function recommendResume(
   posting: Posting,
@@ -194,21 +212,22 @@ export function recommendResume(
 ): ResumeAdvice {
   const winScore = resumeScores[winningResume.slug] ?? 0;
 
-  // Runner-up if within 3 points (close call)
+  // the runner-up, when it is a close call (abs: an affinity tie-break may have put a résumé
+  // a point BELOW the runner-up on top)
   let runnerUp: ResumeAdvice["runnerUp"] = null;
   const others = allResumes
     .filter((r) => r.id !== winningResume.id)
     .map((r) => ({ slug: r.slug, name: r.name, score: resumeScores[r.slug] ?? 0 }))
     .sort((a, b) => b.score - a.score);
-  if (others[0] && winScore - others[0].score <= 3) {
+  if (others[0] && Math.abs(winScore - others[0].score) <= RESUME_CLOSE_CALL_POINTS) {
     runnerUp = others[0];
   }
 
   // Gather JD technical skills (exclude company-domain labels like fintech_domain)
   const mustHaveSet = new Set(
-    posting.requirements
-      .filter((r) => r.strength === "must_have" && !isDomainSkill(r.skill))
-      .map((r) => r.skill),
+    canonicalStack(
+      posting.requirements.filter((r) => r.strength === "must_have" && !isDomainSkill(r.skill)).map((r) => r.skill),
+    ),
   );
   const jdCanonical = Array.from(
     new Set(
@@ -256,28 +275,37 @@ export function recommendResume(
   const addableNames = sortMustFirst(addable);
   const missingNames = sortMustFirst(missing);
   const coveragePct = jdCanonical.length ? Math.round((100 * covered.length) / jdCanonical.length) : null;
+  // what the résumé could cover once tailored with the candidate's other material
+  const tailoredPct = jdCanonical.length ? Math.round((100 * (covered.length + addable.length)) / jdCanonical.length) : null;
 
   const hasAddableMust = addable.some((s) => mustHaveSet.has(s));
   const shouldTailor = addable.length > 0 && (hasAddableMust || addable.length >= 2 || (coveragePct != null && coveragePct < 80));
-  const hasRealGap = missingMust.length > 0 || (jdCanonical.length >= 3 && (coveragePct ?? 100) < 55 && missing.length >= 2);
+  // A real gap is a stated must-have nothing shows. A JD that states no must-haves can still
+  // be a gap when most of its stack is absent from ALL material (tailoring can't close it).
+  const hasRealGap =
+    missingMust.length > 0 ||
+    (mustHaveSet.size === 0 && jdCanonical.length >= 3 && missing.length >= 2 && (tailoredPct ?? 100) < 55);
 
   let action: ResumeAdvice["action"];
   let summary: string;
   const closeBit = runnerUp ? ` (close: ${runnerUp.slug} ${runnerUp.score})` : "";
+  const pulls = addableNames.slice(0, 3).join(", ");
 
-  if (shouldTailor) {
-    action = "tailor";
-    const pulls = addableNames.slice(0, 3).join(", ");
-    const gapBit = missingMust.length ? ` · gap: ${missingMust.slice(0, 2).map(skillText).join(", ")}` : "";
-    summary = `Tailor ${winningResume.slug} — pull in ${pulls}${gapBit}${closeBit}`;
-  } else if (hasRealGap) {
+  if (hasRealGap) {
     action = "gap";
     const gaps = (missingMust.length ? missingMust.map(skillText) : missingNames).slice(0, 3).join(", ");
-    summary = `Best: ${winningResume.slug} · gap: ${gaps} not in your material${closeBit}`;
+    const canAdd = addable.length ? ` · tailoring can add ${pulls}` : "";
+    summary = `Best: ${winningResume.slug} · gap: ${gaps} not in your material${canAdd}${closeBit}`;
+  } else if (shouldTailor) {
+    action = "tailor";
+    summary = `Tailor ${winningResume.slug} — pull in ${pulls}${closeBit}`;
+  } else if (runnerUp) {
+    action = "close_call";
+    summary = `Close call: ${winningResume.name} (${winningResume.slug}, ${winScore}) vs ${runnerUp.name} (${runnerUp.slug}, ${runnerUp.score}) — either fits; send the one that reads closer to the role`;
   } else {
     action = "use_as_is";
     const covBit = coveragePct != null ? ` (${coveragePct}% skill match)` : "";
-    summary = `Apply with ${winningResume.slug} as-is${covBit}${closeBit}`;
+    summary = `Apply with ${winningResume.slug} as-is${covBit}`;
   }
 
   return {

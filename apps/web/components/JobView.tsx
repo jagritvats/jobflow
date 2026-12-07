@@ -1,24 +1,28 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { JobDetail } from "@jobflow/service";
-import { ageText, experienceText, locationText, payText, roleText, sourceText, STATUS_LABEL } from "@/lib/cardText";
+import {
+  RESUME_ACTION_LABEL,
+  ageText,
+  closeCallText,
+  experienceText,
+  locationText,
+  payText,
+  resumeActionTone,
+  resumeScoreLine,
+  roleText,
+  sourceText,
+  STATUS_LABEL,
+  type ResumeLabelSource,
+} from "@/lib/cardText";
 import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
 import { LOCAL_AGENT_GUIDE } from "@/lib/docs";
-import { Badge, Banner, Button, Icon, ScoreRing, btn, type Tone } from "./ui";
+import { Badge, Banner, Button, Icon, ScoreRing, btn } from "./ui";
+import { KnowledgePreview } from "./KnowledgePreview";
 
-const RESUME_ACTION_LABEL: Record<"use_as_is" | "tailor" | "gap", string> = {
-  use_as_is: "apply as-is",
-  tailor: "worth tailoring",
-  gap: "skill gap",
-};
-
-function resumeActionTone(action?: "use_as_is" | "tailor" | "gap"): Tone {
-  if (action === "use_as_is") return "good";
-  if (action === "tailor") return "info";
-  if (action === "gap") return "warn";
-  return "accent";
-}
+/** a base résumé the person can say they're applying with */
+export type ApplyResumeOption = ResumeLabelSource & { isDefault?: boolean };
 
 const TIER3 = new Set(["naukri", "ambitionbox", "glassdoor", "linkedin"]);
 
@@ -48,8 +52,28 @@ const DRAFT_KIND: Record<string, string> = {
  * is a checklist with a fix for each gap, then the three honest options: open the form,
  * pre-fill it on this computer (which always stops for you), or record that you applied.
  */
-export function JobView({ initial }: { initial: JobDetail }) {
+export function JobView({
+  initial,
+  resumes = [],
+  chosenResumeId = null,
+}: {
+  initial: JobDetail;
+  /** the tenant's base résumés (empty in single-résumé mode) */
+  resumes?: ApplyResumeOption[];
+  /** the résumé this job's application already goes out with, if one was chosen */
+  chosenResumeId?: string | null;
+}) {
   const [job, setJob] = useState(initial);
+  const recommendedId = initial.card.bestResume?.id ?? null;
+  // which base résumé goes out with this application: the one already chosen, else the
+  // recommended one, else the default — remembered on the application when it's saved
+  const [applyWith, setApplyWith] = useState<string>(
+    () =>
+      [chosenResumeId, recommendedId, resumes.find((r) => r.isDefault)?.id, resumes[0]?.id].find(
+        (id): id is string => !!id && resumes.some((r) => r.id === id),
+      ) ?? "",
+  );
+  const applyWithId = useId();
   const [bookmarked, setBookmarked] = useState(initial.card.bookmarked);
   const [hidden, setHidden] = useState(initial.card.archived);
   const [notice, setNotice] = useState<string | null>(null);
@@ -67,9 +91,10 @@ export function JobView({ initial }: { initial: JobDetail }) {
   const fillCommand = `pnpm jobflow apply ${c.id} --fill`;
   const bestResume = c.bestResume;
   const tailorHref = bestResume?.slug ? `/tailor/${c.id}?base=${encodeURIComponent(bestResume.slug)}` : `/tailor/${c.id}`;
-  const resumeScoreEntries = bestResume
-    ? Object.entries(bestResume.scores).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    : [];
+  const scoreLine = bestResume ? resumeScoreLine(bestResume, resumes) : null;
+  const closeCall = bestResume ? closeCallText(bestResume, resumes) : null;
+  const applyWithResume = resumes.find((r) => r.id === applyWith) ?? null;
+  const withResume = applyWith ? { baseResumeId: applyWith } : {};
 
   useEffect(() => {
     fetch("/api/jobs", { cache: "no-store" })
@@ -91,10 +116,22 @@ export function JobView({ initial }: { initial: JobDetail }) {
   };
 
   async function setStatus(next: string, msg?: string) {
-    if (!job.application) await send("/api/applications", { postingId: c.id, status: next });
-    else await send("/api/applications", { postingId: c.id, status: next }, "PATCH");
+    if (!job.application) await send("/api/applications", { postingId: c.id, status: next, ...withResume });
+    else await send("/api/applications", { postingId: c.id, status: next, ...withResume }, "PATCH");
     await reload();
     flash(msg ?? `Status: ${STATUS_LABEL[next] ?? next}.`);
+  }
+
+  async function pickApplyResume(id: string) {
+    setApplyWith(id);
+    const name = resumes.find((r) => r.id === id)?.name ?? "that résumé";
+    if (!job.application) {
+      flash(`Applying with ${name} — it's remembered once you save, track or mark this applied.`);
+      return;
+    }
+    const r = await send("/api/applications", { postingId: c.id, baseResumeId: id }, "PATCH");
+    await reload(); // the attachment in the checklist follows the choice
+    flash(r.ok ? `This application now goes out with ${name}.` : "Couldn't save the résumé choice.");
   }
 
   async function toggleSave() {
@@ -102,7 +139,7 @@ export function JobView({ initial }: { initial: JobDetail }) {
     setBookmarked(next);
     await send("/api/postings/bookmark", { postingId: c.id }, next ? "POST" : "DELETE");
     if (next && !job.application) {
-      await send("/api/applications", { postingId: c.id, status: "saved" });
+      await send("/api/applications", { postingId: c.id, status: "saved", ...withResume });
       await reload();
       flash("Saved — it's in your Applications as “Saved”.");
     } else flash(next ? "Saved." : "Removed from Saved.");
@@ -274,31 +311,33 @@ export function JobView({ initial }: { initial: JobDetail }) {
               <h2>Recommended résumé</h2>
               {bestResume.advice && (
                 <Badge tone={resumeActionTone(bestResume.advice.action)}>
-                  {RESUME_ACTION_LABEL[bestResume.advice.action]}
+                  {RESUME_ACTION_LABEL[bestResume.advice.action as string] ?? bestResume.advice.action}
                 </Badge>
               )}
             </div>
             <a className={btn("secondary", "sm")} href={tailorHref}>
               <Icon name="pencil" size={14} />
-              Tailor {bestResume.slug} for this job
+              Tailor {scoreLine?.bestLabel ?? bestResume.slug} for this job
             </a>
           </div>
-          <p className="ux-resume-rec__summary">
-            {bestResume.advice?.summary ?? `Apply with ${bestResume.slug} (${bestResume.name})`}
-          </p>
-          {resumeScoreEntries.length > 0 && (
-            <div className="ux-resume-scores" aria-label="Score by base résumé">
-              {resumeScoreEntries.map(([slug, sc]) => {
-                const winner = slug === bestResume.slug;
-                return (
-                  <span key={slug} className="ux-resume-score-pill" data-best={winner || undefined}>
-                    <span>{slug}</span>
-                    <strong className="num">{sc}</strong>
-                  </span>
-                );
-              })}
-            </div>
+          {scoreLine && (
+            <p className="ux-resume-rec__line">
+              {closeCall ? (
+                <b>{closeCall}</b>
+              ) : (
+                <>
+                  Best with <b>{scoreLine.bestLabel}</b> · <span className="num">{scoreLine.bestScore}</span>
+                </>
+              )}
+              {scoreLine.others.length > 0 && (
+                <span className="ux-resume-rec__others">
+                  {" "}
+                  ({scoreLine.others.map((o) => `${o.label} ${o.score}`).join(", ")})
+                </span>
+              )}
+            </p>
           )}
+          {bestResume.advice?.summary && <p className="ux-resume-rec__summary">{bestResume.advice.summary}</p>}
           {bestResume.advice && (bestResume.advice.addableSkills.length > 0 || bestResume.advice.missingSkills.length > 0) && (
             <dl className="ux-kv ux-resume-rec__skills">
               {bestResume.advice.addableSkills.length > 0 && (
@@ -418,6 +457,23 @@ export function JobView({ initial }: { initial: JobDetail }) {
       {/* ── apply ── */}
       <section className="card-block ux-apply" id="apply">
         <h2>Apply</h2>
+        {resumes.length > 1 && (
+          <div className="apply-with-row">
+            <label htmlFor={applyWithId}>{status && !BEFORE_APPLY.has(status) ? "Applied with" : "Applying with"}</label>
+            <select id={applyWithId} className="select" value={applyWith} onChange={(e) => void pickApplyResume(e.target.value)}>
+              {resumes.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {`${r.name}${r.id === recommendedId ? " (recommended)" : r.isDefault ? " (default)" : ""}`}
+                </option>
+              ))}
+            </select>
+            <span className="hint">
+              {applyWithResume && applyWithResume.id !== recommendedId && recommendedId
+                ? `Recommended for this job: ${resumes.find((r) => r.id === recommendedId)?.name ?? bestResume?.name ?? "another résumé"}. Your choice is remembered on this application.`
+                : "Remembered on this application, so you know later which version they saw."}
+            </span>
+          </div>
+        )}
         {status && !BEFORE_APPLY.has(status) ? (
           <>
             <p>
@@ -546,7 +602,7 @@ export function JobView({ initial }: { initial: JobDetail }) {
         {job.drafts.length === 0 ? (
           <p className="empty-note">
             None yet. <a href={`/tailor/${c.id}`}>Tailor</a> drafts a résumé, cover letter or answers using only your résumé, your Evidence
-            Bank and your skills — rephrased for this job, never extended.
+            Bank, your knowledge base and your skills — rephrased for this job, never extended.
           </p>
         ) : (
           <ul className="ux-list">
@@ -562,6 +618,7 @@ export function JobView({ initial }: { initial: JobDetail }) {
             </li>
           </ul>
         )}
+        <KnowledgePreview postingId={c.id} />
       </section>
 
       {/* ── description ── */}

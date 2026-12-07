@@ -252,10 +252,24 @@ export class InMemoryRepository implements Repository {
   async listActivePostings(): Promise<Posting[]> {
     return [...this.postings.values()].filter((p) => p.isActive && p.status === "active");
   }
+  async listActivePostingIds(): Promise<string[]> {
+    return (await this.listActivePostings()).map((p) => p.id);
+  }
   async countActivePostings(): Promise<number> {
     let n = 0;
     for (const p of this.postings.values()) if (p.isActive && p.status === "active") n++;
     return n;
+  }
+  async findPostingIdsByPrefix(prefix: string, limit = 50): Promise<string[]> {
+    // same sanitizing as the SQL store: only hex digits + dashes take part in the match
+    const want = prefix.toLowerCase().replace(/[^0-9a-f-]/g, "");
+    if (!want) return [];
+    const out: string[] = [];
+    for (const p of this.postings.values()) {
+      if (out.length >= limit) break;
+      if (p.isActive && p.status === "active" && p.id.toLowerCase().startsWith(want)) out.push(p.id);
+    }
+    return out;
   }
   async listPostingsByCompany(companyId: string): Promise<Posting[]> {
     return [...this.postings.values()].filter(
@@ -479,18 +493,31 @@ export class InMemoryRepository implements Repository {
     return (this.resumes.get(tenantId) ?? []).find((r) => r.slug.toLowerCase() === want) ?? null;
   }
   async saveResume(r: Resume): Promise<Resume> {
+    // a known id under another tenant is a no-op, like the SQL upsert's WHERE
     for (const [t, list] of this.resumes) if (t !== r.tenantId && list.some((x) => x.id === r.id)) return r;
     const list = this.resumes.get(r.tenantId) ?? [];
-    if (r.isDefault) for (const x of list) x.isDefault = false;
-    const idx = list.findIndex((x) => x.id === r.id || x.slug.toLowerCase() === r.slug.toLowerCase());
-    if (idx >= 0) list[idx] = { ...r, id: list[idx]!.id };
-    else list.push({ ...r });
+    // the slug of an existing row wins over the id (same rule as the SQL store; see Repository)
+    const slugIdx = list.findIndex((x) => x.slug.toLowerCase() === r.slug.toLowerCase());
+    const idx = slugIdx >= 0 ? slugIdx : list.findIndex((x) => x.id === r.id);
+    const prev = idx >= 0 ? list[idx]! : null;
+    // when r.id names a DIFFERENT row than the slug, that row is left untouched (SQL can't
+    // merge two rows either: the update lands on the slug's row)
+    const saved: Resume = { ...r, id: prev?.id ?? r.id, createdAt: prev?.createdAt ?? r.createdAt };
+    if (saved.isDefault) for (const x of list) if (x.id !== saved.id) x.isDefault = false;
+    if (idx >= 0) list[idx] = saved;
+    else list.push(saved);
     this.resumes.set(r.tenantId, list);
-    return idx >= 0 ? list[idx]! : r;
+    return { ...saved };
   }
   async deleteResume(tenantId: string, id: string): Promise<void> {
     const list = this.resumes.get(tenantId);
-    if (list) this.resumes.set(tenantId, list.filter((r) => r.id !== id));
+    if (!list || !list.some((r) => r.id === id)) return;
+    this.resumes.set(tenantId, list.filter((r) => r.id !== id));
+    // mirror the SQL foreign keys: matches + applications keep their rows with the pointer
+    // cleared (on delete set null); drafts made FROM the résumé go with it (on delete cascade)
+    for (const m of this.matches.get(tenantId) ?? []) if (m.resumeId === id) m.resumeId = null;
+    for (const a of this.applications.get(tenantId) ?? []) if (a.baseResumeId === id) a.baseResumeId = null;
+    this.generations = this.generations.filter((g) => !(g.tenantId === tenantId && g.baseResumeId === id));
   }
   async setDefaultResume(tenantId: string, id: string): Promise<void> {
     const list = this.resumes.get(tenantId);
@@ -519,7 +546,8 @@ export class InMemoryRepository implements Repository {
         // feed = active + non-invalidated + non-stale + not archived by this tenant + canonical
         // (a match scored before its posting became a duplicate is stale)
         if (!posting || !posting.isActive || posting.status !== "active" || posting.canonicalId || archived.has(posting.id)) return null;
-        return { ...m, posting };
+        // like the SQL store: feed rows never carry the JD embedding (callers don't read it)
+        return { ...m, posting: { ...posting, jdEmbedding: null } };
       })
       .filter((x): x is Match & { posting: Posting } => x !== null)
       .slice(0, limit);
@@ -576,12 +604,16 @@ export class InMemoryRepository implements Repository {
     postingId: string | null,
     kind: GenerationKind,
     prompt = "",
+    baseResumeId?: string | null,
   ): Promise<Generation | null> {
-    return (
-      this.generations.find(
-        (g) => g.tenantId === tenantId && g.postingId === postingId && g.kind === kind && g.prompt === prompt,
-      ) ?? null
-    );
+    // newest first, like the SQL store's `order by created_at desc limit 1`
+    let best: Generation | null = null;
+    for (const g of this.generations) {
+      if (g.tenantId !== tenantId || g.postingId !== postingId || g.kind !== kind || g.prompt !== prompt) continue;
+      if (baseResumeId !== undefined && (g.baseResumeId ?? null) !== baseResumeId) continue;
+      if (!best || +new Date(g.createdAt as string | Date) >= +new Date(best.createdAt as string | Date)) best = g;
+    }
+    return best;
   }
   async listGenerations(tenantId: string, postingId?: string | null): Promise<Generation[]> {
     return this.generations.filter(
@@ -589,9 +621,11 @@ export class InMemoryRepository implements Repository {
     );
   }
   async saveGeneration(g: Generation): Promise<Generation> {
-    // replace-the-slot: one row per (tenant, posting, kind, prompt)
+    // replace-the-slot: one row per (tenant, posting, kind, prompt, base résumé)
+    const base = g.baseResumeId ?? null;
     this.generations = this.generations.filter(
-      (x) => !(x.tenantId === g.tenantId && x.postingId === g.postingId && x.kind === g.kind && x.prompt === g.prompt),
+      (x) =>
+        !(x.tenantId === g.tenantId && x.postingId === g.postingId && x.kind === g.kind && x.prompt === g.prompt && (x.baseResumeId ?? null) === base),
     );
     this.generations.push(g);
     return g;

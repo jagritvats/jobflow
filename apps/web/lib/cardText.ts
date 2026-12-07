@@ -75,3 +75,74 @@ export const STATUS_LABEL: Record<string, string> = {
   withdrawn: "Withdrawn",
   ghosted: "No response",
 };
+
+// ── multi-résumé advice: one wording for the card, the Job page and the feed filters ──
+
+type BestResume = NonNullable<FeedCard["bestResume"]>;
+/** a base résumé as the lists carry it: per-résumé scores are keyed by slug, people read the name */
+export interface ResumeLabelSource {
+  id: string;
+  slug: string;
+  name: string;
+}
+
+/** short pill on the card */
+export const RESUME_ACTION_PILL: Record<string, string> = {
+  use_as_is: "as-is",
+  tailor: "tailor",
+  gap: "gap",
+  close_call: "close call",
+};
+
+/** the Job page's badge */
+export const RESUME_ACTION_LABEL: Record<string, string> = {
+  use_as_is: "apply as-is",
+  tailor: "worth tailoring",
+  gap: "skill gap",
+  close_call: "close call",
+};
+
+export function resumeActionTone(action?: string | null): "good" | "info" | "warn" | "accent" | "neutral" {
+  if (action === "use_as_is") return "good";
+  if (action === "tailor") return "info";
+  if (action === "gap") return "warn";
+  if (action === "close_call") return "neutral";
+  return "accent";
+}
+
+/** slug → the label the person gave it (falls back to the slug) */
+export function resumeLabeler(best: Pick<BestResume, "slug" | "name"> | null, resumes: readonly ResumeLabelSource[] = []): (slug: string) => string {
+  const bySlug = new Map(resumes.map((r) => [r.slug.toLowerCase(), r.name || r.slug]));
+  return (slug: string) => {
+    const known = bySlug.get(slug.toLowerCase());
+    if (known) return known;
+    if (best && best.slug.toLowerCase() === slug.toLowerCase() && best.name) return best.name;
+    return slug;
+  };
+}
+
+/**
+ * "Best with Backend SDE-2 · 82" and the others, best first: every per-résumé score is in
+ * plain sight, not behind a hover.
+ */
+export function resumeScoreLine(best: BestResume, resumes: readonly ResumeLabelSource[] = []) {
+  const label = resumeLabeler(best, resumes);
+  const bestScore = best.scores[best.slug] ?? best.score;
+  const others = Object.entries(best.scores)
+    .filter(([slug]) => slug.toLowerCase() !== best.slug.toLowerCase())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([slug, score]) => ({ slug, label: label(slug), score }));
+  return { bestLabel: label(best.slug), bestScore, others, label };
+}
+
+/** "Close call: Backend SDE-2 or AI / LLM" — null unless the advice is a close call naming both */
+export function closeCallText(best: BestResume, resumes: readonly ResumeLabelSource[] = []): string | null {
+  const advice = best.advice;
+  if (!advice || (advice.action as string) !== "close_call") return null;
+  const label = resumeLabeler(best, resumes);
+  const a = advice.resumeName || label(advice.resumeSlug || best.slug);
+  const runner = advice.runnerUp;
+  if (!runner) return null;
+  const b = runner.name || label(runner.slug);
+  return `Close call: ${a} or ${b}`;
+}

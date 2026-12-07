@@ -12,8 +12,8 @@ export type CurrencyBucket = "USD" | "INR" | "OTHER";
 export const CURRENCY_BUCKETS: readonly CurrencyBucket[] = ["USD", "INR", "OTHER"];
 const BUCKET_SET = new Set<string>(CURRENCY_BUCKETS);
 
-export type ResumeActionFilter = "use_as_is" | "tailor" | "gap";
-export const RESUME_ACTIONS: readonly ResumeActionFilter[] = ["use_as_is", "tailor", "gap"];
+export type ResumeActionFilter = "use_as_is" | "tailor" | "gap" | "close_call";
+export const RESUME_ACTIONS: readonly ResumeActionFilter[] = ["use_as_is", "tailor", "gap", "close_call"];
 const RESUME_ACTION_SET = new Set<string>(RESUME_ACTIONS);
 const RESUME_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 
@@ -36,7 +36,7 @@ export interface FeedFilters {
   geos: Set<string>;
   /** Winning base résumé slugs (lowercase); empty = all résumés. */
   resumes: Set<string>;
-  /** Subset of "use_as_is" | "tailor" | "gap"; empty = all apply-readiness states. */
+  /** Subset of "use_as_is" | "tailor" | "gap" | "close_call"; empty = all apply-readiness states. */
   resumeActions: Set<string>;
   /** Subset of "startup" | "corporate"; empty = all company types. */
   companyTypes: Set<string>;

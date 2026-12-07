@@ -6001,3 +6001,248 @@ section[id] {
   color: var(--text);
   border-color: var(--border-strong);
 }
+
+/* ── per-résumé scores on the card, "applied with", server paging (token-only, all 3 styles) ── */
+.match__resume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s-1) var(--s-2);
+  margin-top: var(--s-3);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.match__resume b {
+  color: var(--text);
+  font-weight: 600;
+}
+.match__resume .num {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.match__resume-scores,
+.match__resume-scores .num {
+  color: var(--text-3);
+}
+/* the advice pill is a Badge here: keep the badge's own border, just compact the text */
+.match__resume .match__resume-pill {
+  padding: 0 var(--s-2);
+  border: 1px solid var(--border-strong);
+  align-self: center;
+}
+.match__resume .badge--good.match__resume-pill {
+  border-color: var(--good-border);
+}
+.match__resume .badge--info.match__resume-pill {
+  border-color: var(--info-border);
+}
+.match__resume .badge--warn.match__resume-pill {
+  border-color: var(--warn-border);
+}
+
+.applied-with {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.applied-with__label {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.applied-with__select {
+  min-width: 0;
+  max-width: 14rem;
+  height: var(--h-sm, 32px);
+  padding-block: 0;
+  font-size: var(--fs-sm);
+}
+
+.feed-more--server {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-3);
+  margin-top: var(--s-5);
+  padding: var(--s-3) 0;
+  border-top: 1px dashed var(--border);
+}
+
+.ux-resume-rec__line {
+  color: var(--text-2);
+  font-size: var(--fs-base);
+}
+.ux-resume-rec__line b {
+  color: var(--text);
+}
+.ux-resume-rec__line .num {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.ux-resume-rec__others {
+  color: var(--text-3);
+}
+.ux-resume-rec .ux-resume-rec__summary {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+.apply-with-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+  margin-bottom: var(--s-4);
+  padding: var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.apply-with-row > label {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+.apply-with-row .select {
+  width: auto;
+  min-width: 12rem;
+  max-width: 100%;
+}
+.apply-with-row .hint {
+  flex: 1 1 16rem;
+}
+
+/* ── knowledge base (Profile) + résumé editor: reuse the résumé-list rows ── */
+.kb__count {
+  margin: 0;
+  white-space: nowrap;
+}
+.kb-item[data-off] {
+  border-style: dashed;
+  background: transparent;
+}
+.kb-item[data-off] .resumes-item__title strong {
+  color: var(--text-2);
+}
+.kb-item__tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+}
+.kb-item__switch {
+  font-size: var(--fs-sm) !important;
+  color: var(--text-2) !important;
+  align-items: center !important;
+}
+.kb-item__switch input {
+  margin-top: 0 !important;
+}
+/* the editor opens under its row, full width */
+.kb-editor {
+  flex: 1 1 100%;
+  display: grid;
+  gap: var(--s-3);
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.kb-editor__body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.kb-editor__label {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text);
+}
+.kb-editor__body .textarea {
+  width: 100%;
+  min-height: 8rem;
+}
+.kb-editor__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+}
+.kb-import__opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-5);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.kb-paste {
+  display: grid;
+  gap: var(--s-2);
+}
+
+/* ── "What will a draft for this job get?" (Job page) ── */
+.kb-preview {
+  display: grid;
+  gap: var(--s-3);
+  margin-top: var(--s-3);
+  justify-items: start;
+}
+.kb-preview__body {
+  display: grid;
+  gap: var(--s-3);
+  width: 100%;
+  padding: var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.kb-preview__group {
+  display: grid;
+  gap: var(--s-2);
+}
+.kb-preview__h {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+.kb-preview__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s-2);
+}
+.kb-preview__chunk {
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.kb-preview__chunk summary {
+  cursor: pointer;
+  color: var(--text);
+}
+.kb-preview__chunk summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.kb-preview__text {
+  margin-top: var(--s-2);
+  white-space: pre-wrap;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.kb-preview__excerpt {
+  margin-top: var(--s-1);
+  white-space: pre-wrap;
+}
+/* the excerpt stands in for the closed passage; once it's open the full text says it */
+.kb-preview__chunk details[open] + .kb-preview__excerpt {
+  display: none;
+}
+.kb-preview__warn {
+  color: var(--warn);
+}

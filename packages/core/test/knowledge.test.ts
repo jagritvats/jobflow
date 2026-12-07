@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chunkKnowledge, selectKnowledge, type KnowledgeDoc } from "../src/index.js";
+import { chunkKnowledge, parseKnowledgeMarkdown, selectKnowledge, type KnowledgeDoc } from "../src/index.js";
 
 const T = "00000000-0000-4000-8000-000000000002";
 let n = 0;
@@ -68,5 +68,18 @@ describe("selectKnowledge", () => {
     const s = selectKnowledge([rules, huge], { skills: [], text: "" });
     expect(s.rules.map((d) => d.title)).toEqual(["Wording rules"]);
     expect(s.skippedRules).toEqual(["Huge rules"]);
+  });
+});
+
+describe("parseKnowledgeMarkdown", () => {
+  it("reads front matter: title, tags, kind, enabled", () => {
+    const raw = "---\ntitle: \"My rules\"\ntags: [voice, style]\nkind: rules\nenabled: false\n---\n# Ignored heading\nNo em dashes.\n";
+    const d = parseKnowledgeMarkdown(raw, "file-name");
+    expect(d).toEqual({ title: "My rules", body: "# Ignored heading\nNo em dashes.", tags: ["voice", "style"], kind: "rules", enabled: false });
+  });
+
+  it("falls back to the first # heading (removed from the body), then the file name", () => {
+    expect(parseKnowledgeMarkdown(String.fromCharCode(0xfeff) + "# Projects\r\n\r\nBuilt a queue.", "x")).toMatchObject({ title: "Projects", body: "Built a queue.", kind: "notes", enabled: true, tags: [] });
+    expect(parseKnowledgeMarkdown("Just text.", "story")).toMatchObject({ title: "story", body: "Just text." });
   });
 });

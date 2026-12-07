@@ -97,7 +97,10 @@ export interface GenerationDTO {
 
 /** Everything a draft depends on, loaded once per request. */
 interface Inputs {
+  /** the profile projected onto `baseResume` (its text, LaTeX, skills, targets) */
   profile: Profile;
+  /** the stored profile, before any résumé projection */
+  rawProfile: Profile;
   baseResume: Resume | null;
   resumesById: Map<string, Resume>;
   evidence: Evidence[];
@@ -130,13 +133,19 @@ async function loadInputs(
   if (baseResumeRef?.trim()) {
     const q = baseResumeRef.trim().toLowerCase();
     baseResume = resumes.find((r) => r.id === baseResumeRef.trim() || r.slug.toLowerCase() === q) ?? null;
+    // an unknown base must not silently become the profile/default résumé
+    if (!baseResume) throw new ProviderError(`There's no résumé "${baseResumeRef.trim()}".`, baseResumeRef, 404);
   } else if (resumes.length) {
     const winId = matchList[0]?.resumeId ?? null;
     baseResume = (winId ? resumesById.get(winId) : null) ?? resumes.find((r) => r.isDefault) ?? resumes[0] ?? null;
   }
-  const profile = baseResume ? projectProfileForResume(rawProfile, baseResume) : rawProfile;
   const llm = tenantProvider(config);
-  return { profile, baseResume, resumesById, evidence, contexts, knowledge, config, posting, llm };
+  return withBase({ profile: rawProfile, rawProfile, baseResume: null, resumesById, evidence, contexts, knowledge, config, posting, llm }, baseResume);
+}
+
+/** The same inputs, judged from another base résumé (null = the profile itself). */
+function withBase(inp: Inputs, baseResume: Resume | null): Inputs {
+  return { ...inp, baseResume, profile: baseResume ? projectProfileForResume(inp.rawProfile, baseResume) : inp.rawProfile };
 }
 
 /**
@@ -267,9 +276,10 @@ export async function generateTailored(repo: Repository, tenantId: string, input
   const baseResumeSlug = inp.baseResume?.slug ?? null;
   const jdSkills = inp.posting?.jdSkills;
 
-  // cache hit: the slot exists and its inputs haven't changed
+  // cache hit: this base résumé's slot exists and its inputs haven't changed (drafts are kept
+  // per base, so trying another base and coming back finds the first draft still there)
   if (!input.force) {
-    const existing = await repo.getGeneration(tenantId, postingId, input.kind, prompt);
+    const existing = await repo.getGeneration(tenantId, postingId, input.kind, prompt, inp.baseResume?.id ?? null);
     if (existing && existing.inputHash === hash && !isEchoJunk(existing)) {
       const slug = existing.baseResumeId ? (inp.resumesById.get(existing.baseResumeId)?.slug ?? baseResumeSlug) : null;
       return toDTO(existing, { cached: true, stale: false, baseResumeSlug: slug, jdSkills });
@@ -338,32 +348,54 @@ async function runGenerator(
  * reads as current until its inputs change; it's marked edited so the UI can warn
  * before a regenerate replaces it.
  */
-export async function saveEditedDraft(repo: Repository, tenantId: string, input: { postingId: string | null; kind: DraftKind; question?: string; text: string }): Promise<GenerationDTO> {
+export async function saveEditedDraft(
+  repo: Repository,
+  tenantId: string,
+  input: {
+    postingId: string | null;
+    kind: DraftKind;
+    question?: string;
+    text: string;
+    /** which base résumé's draft (id or slug; null = the profile-based one); omitted = the newest draft in the slot */
+    baseResume?: string | null;
+  },
+): Promise<GenerationDTO> {
   if (input.kind === "resume") throw new ProviderError("Bullet variants aren't edited as text.", "", 400);
   await ensureTenant(repo, tenantId);
-  const existing = await repo.getGeneration(tenantId, input.postingId, input.kind, slotPrompt(input.kind, input.question));
+  let baseId: string | null | undefined;
+  let baseSlug: string | null = null;
+  if (input.baseResume === null) baseId = null;
+  else if (input.baseResume?.trim()) {
+    const ref = input.baseResume.trim();
+    const r = (await repo.getResumeBySlug(tenantId, ref)) ?? (await repo.getResume(tenantId, ref));
+    if (!r) throw new ProviderError(`There's no résumé "${ref}".`, ref, 404);
+    baseId = r.id;
+    baseSlug = r.slug;
+  }
+  const existing = await repo.getGeneration(tenantId, input.postingId, input.kind, slotPrompt(input.kind, input.question), baseId);
   if (!existing) throw new ProviderError("There's no draft to save yet — generate one first.", "", 404);
+  if (existing.baseResumeId && !baseSlug) baseSlug = (await repo.getResume(tenantId, existing.baseResumeId))?.slug ?? null;
   const content = input.kind === "cover_letter" ? JSON.stringify({ text: input.text, note: parseLetter(existing.content).note }) : input.text;
   const model = existing.model.endsWith(EDITED) ? existing.model : existing.model + EDITED;
+  // the edit stays in the draft's own base slot (saveGeneration keys on existing.baseResumeId)
   const saved = await repo.saveGeneration({ ...existing, content, model });
-  return toDTO(saved, { cached: true, stale: false });
+  return toDTO(saved, { cached: true, stale: false, baseResumeSlug: baseSlug });
 }
 
 /** Cached drafts for a posting (or generic when postingId is null/omitted) — for the UI.
- *  For one posting, each draft also says whether its inputs have changed since. */
+ *  There may be one per base résumé. For one posting, each draft also says whether its inputs
+ *  have changed since — judged against ITS OWN base résumé, never the job's current winner. */
 export async function listTailored(repo: Repository, tenantId: string, postingId?: string | null): Promise<GenerationDTO[]> {
   await ensureTenant(repo, tenantId);
   const rows = (await repo.listGenerations(tenantId, postingId)).filter((g) => g.kind !== "rerank" && !isEchoJunk(g));
   const inp = typeof postingId === "string" ? await loadInputs(repo, tenantId, postingId).catch(() => null) : null;
   const resumesById = inp?.resumesById ?? new Map((await repo.listResumes(tenantId)).map((r) => [r.id, r]));
   return rows.map((g) => {
-    const slug = g.baseResumeId ? (resumesById.get(g.baseResumeId)?.slug ?? null) : null;
-    return toDTO(g, {
-      cached: true,
-      baseResumeSlug: slug,
-      jdSkills: inp?.posting?.jdSkills,
-      stale: inp ? inputHash(inp, g.kind, g.prompt, g.kind === "cover_letter" ? parseLetter(g.content).note : "") !== g.inputHash : false,
-    });
+    const base = g.baseResumeId ? (resumesById.get(g.baseResumeId) ?? null) : null;
+    const note = g.kind === "cover_letter" ? parseLetter(g.content).note : "";
+    // a base résumé that no longer exists can't vouch for the draft: stale
+    const stale = inp ? (g.baseResumeId && !base ? true : inputHash(withBase(inp, base), g.kind, g.prompt, note) !== g.inputHash) : false;
+    return toDTO(g, { cached: true, baseResumeSlug: base?.slug ?? null, jdSkills: inp?.posting?.jdSkills, stale });
   });
 }
 

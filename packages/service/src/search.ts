@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { NewPosting, Repository } from "@jobflow/db";
-import { SearchQuery, effectiveMarkets, normCompany, scorePosting, type Match, type Posting, type SavedSearch, type SearchQueryInput, type SourceKind } from "@jobflow/core";
+import {
+  SearchQuery,
+  buildCandidateSkillIndex,
+  effectiveMarkets,
+  normCompany,
+  recommendResume,
+  scorePostingMulti,
+  type Match, type Posting, type SavedSearch, type SearchQueryInput, type SourceKind } from "@jobflow/core";
 import type { SourceAdapter } from "@jobflow/adapters";
 import { adhocSearch, isOnboarded, loadProfile, runSavedSearch, type AdhocSearchResult } from "@jobflow/pipeline";
 import { corpusEmbedder } from "./embedder.js";
@@ -201,7 +208,17 @@ export async function keepSearchResult(repo: Repository, tenantId: string, id: s
 export async function scoreKept(repo: Repository, tenantId: string, posting: Posting): Promise<void> {
   const profile = await repo.getProfile(tenantId);
   if (!profile || !isOnboarded(profile)) return;
-  const s = scorePosting(posting, profile);
+  // the same multi-résumé scorer as a full rank, so a kept job has a recommended résumé (and
+  // advice) that tailoring and a new application default to
+  const resumes = await repo.listResumes(tenantId);
+  const multi = scorePostingMulti(posting, profile, resumes);
+  const s = multi.best;
+  let advice: Match["resumeAdvice"] = null;
+  if (multi.winningResume) {
+    const [evidence, kb] = await Promise.all([repo.listEvidence(tenantId), repo.listKnowledge(tenantId)]);
+    const index = buildCandidateSkillIndex(resumes, evidence, kb, profile.prefs.stackProfile);
+    advice = recommendResume(posting, multi.winningResume, resumes, multi.resumeScores, index);
+  }
   const match: Match = {
     id: randomUUID(),
     tenantId,
@@ -214,6 +231,10 @@ export async function scoreKept(repo: Repository, tenantId: string, posting: Pos
     stackNote: s.flags.stack.note,
     levelNote: s.flags.levelNote,
     redFlags: s.flags.hardExclusionReason ? [...s.flags.redFlags, s.flags.hardExclusionReason] : s.flags.redFlags,
+    resumeId: multi.winningResume?.id ?? null,
+    resumeSlug: multi.winningResume?.slug ?? null,
+    resumeScores: Object.keys(multi.resumeScores).length ? multi.resumeScores : null,
+    resumeAdvice: advice,
     generatedAt: new Date(),
   };
   await repo.saveMatches([match]);

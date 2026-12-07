@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { agentTenant } from "./tenant.js";
-import type { Job } from "@jobflow/core";
-import { COVER_LETTER_ANSWER_KEY, JOB_RUNTIME } from "@jobflow/core";
+import type { Job, StoredFile } from "@jobflow/core";
+import { COVER_LETTER_ANSWER_KEY, JOB_RUNTIME, resolveResumeAttachment } from "@jobflow/core";
 import { createFileStore, type Repository } from "@jobflow/db";
 import {
   buildFillPlan,
@@ -120,37 +121,35 @@ async function formFill(repo: Repository, job: Job, ctx: HandlerCtx): Promise<Re
   const applicant = mapContactToApplicant(profile.prefs.contact, answers);
   // the saved cover letter goes to the form's cover-letter field, not the fuzzy question matcher
   if (coverLetter?.trim()) applicant.coverLetter = coverLetter;
-  // prefer this application's tailored PDF; else chosen/recommended base résumé file;
-  // else explicit contact.resumePath; else uploaded profile.resumeFile (§ per-role attach).
-  if (app?.tailoredResumeUrl) {
-    applicant.resumePath = app.tailoredResumeUrl;
-  } else {
-    const files = createFileStore();
-    const [resumes, matches] = await Promise.all([
-      repo.listResumes(agentTenant()),
-      repo.listMatchesForPostings(agentTenant(), [postingId]),
-    ]);
-    const recId = matches[0]?.resumeId ?? null;
-    const byId = new Map(resumes.map((r) => [r.id, r]));
-    const ordered = [
-      app?.baseResumeId ? byId.get(app.baseResumeId) : undefined,
-      recId ? byId.get(recId) : undefined,
-      resumes.find((r) => r.isDefault),
-      resumes[0],
-    ];
-    let resolved: string | null = null;
-    for (const r of ordered) {
-      if (!r?.resumeFile) continue;
-      resolved = await files.localPath(r.resumeFile.key).catch(() => null);
-      if (resolved) break;
-    }
-    if (resolved) {
-      applicant.resumePath = resolved;
-    } else if (!applicant.resumePath && profile.resumeFile) {
-      const p = await files.localPath(profile.resumeFile.key).catch(() => null);
-      if (p) applicant.resumePath = p;
-    }
-  }
+  // the SAME resolver the apply plan uses (core), so what the person reviewed is what's attached:
+  // tailored PDF → the chosen résumé (application's, else the recommended one) → default/profile.
+  // A chosen résumé without a file attaches NOTHING (never another résumé's PDF); the person
+  // attaches one at the review screen.
+  const files = createFileStore();
+  const [resumes, matches] = await Promise.all([
+    repo.listResumes(agentTenant()),
+    repo.listMatchesForPostings(agentTenant(), [postingId]),
+  ]);
+  const stored = [...resumes.map((r) => r.resumeFile), profile.resumeFile].filter((f): f is StoredFile => !!f);
+  const paths = new Map<string, string | null>(
+    await Promise.all(stored.map(async (f) => [f.key, await files.localPath(f.key).catch(() => null)] as const)),
+  );
+  const resume = resolveResumeAttachment({
+    application: app,
+    resumes,
+    profile,
+    recommendedResumeId: matches[0]?.resumeId ?? null,
+    fileExists: (path) => {
+      try {
+        return statSync(path).isFile();
+      } catch {
+        return false;
+      }
+    },
+    storedPath: (f) => paths.get(f.key) ?? null,
+  });
+  // overrides mapContactToApplicant's contact.resumePath: the resolver already weighed it
+  applicant.resumePath = resume.source === "none" ? undefined : resume.path;
   if (!applicant.email) throw new Error("No contact email set — fill your contact details in Settings first.");
 
   // unknown / aggregator sources get the conservative generic field map (fieldMapFor),
@@ -163,9 +162,15 @@ async function formFill(repo: Repository, job: Job, ctx: HandlerCtx): Promise<Re
 
   // record progress on the CRM (awaiting human review — never auto-submitted)
   if (app) {
-    await repo.upsertApplication({ ...app, status: app.status === "saved" ? "drafting" : app.status, nextAction: "review & submit (form pre-filled)" });
+    // the application remembers which base résumé was attached (if it didn't already)
+    await repo.upsertApplication({
+      ...app,
+      status: app.status === "saved" ? "drafting" : app.status,
+      nextAction: "review & submit (form pre-filled)",
+      baseResumeId: app.baseResumeId ?? (resume.source === "resume" ? (resume.resumeId ?? null) : null),
+    });
   }
-  return { filled: report.filled, answersMatched: report.answersMatched, skipped: report.skippedNoField, reviewUrl: report.reviewUrl, submitted: false, dryRunPreview: renderDryRun(plan).split("\n").slice(0, 2).join(" ") };
+  return { filled: report.filled, answersMatched: report.answersMatched, skipped: report.skippedNoField, reviewUrl: report.reviewUrl, submitted: false, resume: { source: resume.source, slug: resume.resumeSlug ?? null, ...(resume.reason ? { note: resume.reason } : {}) }, dryRunPreview: renderDryRun(plan).split("\n").slice(0, 2).join(" ") };
 }
 
 /** Tier-3 job sources the `tier3_poll` handler can browse (ambitionbox/glassdoor are enrichers). */

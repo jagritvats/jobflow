@@ -1,5 +1,5 @@
 import { blankProfile, isOnboarded } from "@jobflow/pipeline";
-import { listResumes, summarizeResume, tenantProvider } from "@jobflow/service";
+import { listKnowledgeDocs, listResumes, summarizeResume, tenantProvider } from "@jobflow/service";
 import { isOfflineProvider } from "@jobflow/llm";
 import { pageAuth } from "@/lib/auth";
 import { getRepo, ensureTenant } from "@/lib/repo";
@@ -8,11 +8,12 @@ import { listSources } from "@/lib/sources";
 import { AppFrame } from "@/components/AppFrame";
 import { ProfileForm, type GenericDraft } from "@/components/ProfileForm";
 import { ResumesManager } from "@/components/ResumesManager";
+import { KnowledgeBase, type KnowledgeDocDTO } from "@/components/KnowledgeBase";
 import { SectionNav } from "@/components/ui/SectionNav";
 
 export const dynamic = "force-dynamic";
 
-/** Anchors for the profile form — the ids live on ResumesManager & ProfileForm sections. */
+/** Anchors for the profile form — the ids live on ResumesManager, ProfileForm & KnowledgeBase sections. */
 const PROFILE_SECTIONS = [
   { id: "resumes", label: "Base résumés" },
   { id: "resume", label: "Résumé" },
@@ -23,18 +24,20 @@ const PROFILE_SECTIONS = [
   { id: "evidence", label: "Evidence Bank" },
   { id: "context", label: "Connected context" },
   { id: "answers", label: "Reusable answers" },
+  { id: "knowledge", label: "Knowledge base" },
 ];
 
 export default async function ProfilePage() {
   const auth = await pageAuth("/profile");
   const repo = await getRepo();
   await ensureTenant(repo, auth.tenantId);
-  const [profile, config, rawResumes, rawDrafts, sources] = await Promise.all([
+  const [profile, config, rawResumes, rawDrafts, sources, knowledge] = await Promise.all([
     repo.getProfile(auth.tenantId).then((p) => p ?? blankProfile(auth.tenantId)),
     repo.getConfig(auth.tenantId),
     listResumes(repo, auth.tenantId),
     listTailored(auth.tenantId, null),
     listSources(auth.tenantId),
+    listKnowledgeDocs(repo, auth.tenantId),
   ]);
   const drafts: GenericDraft[] = rawDrafts
     .filter((d) => d.kind !== "resume")
@@ -67,6 +70,7 @@ export default async function ProfilePage() {
             initialSources={sources}
             llmReady={!isOfflineProvider(tenantProvider(config))}
           />
+          <KnowledgeBase initialDocs={JSON.parse(JSON.stringify(knowledge)) as KnowledgeDocDTO[]} />
         </div>
       </div>
     </AppFrame>

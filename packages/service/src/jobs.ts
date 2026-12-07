@@ -19,7 +19,15 @@ export interface JobApplyReadiness {
   applyUrl: string | null;
   /** what to fix before pre-filling, in the order to fix it */
   missing: ApplyGap[];
-  resume: { source: "tailored" | "resume" | "profile" | "none"; fileName: string | null; exists: boolean; resumeSlug?: string | null; resumeName?: string | null };
+  resume: {
+    source: "tailored" | "resume" | "profile" | "none";
+    fileName: string | null;
+    exists: boolean;
+    resumeSlug?: string | null;
+    resumeName?: string | null;
+    /** why nothing is attached (source "none"), e.g. the chosen résumé has no file */
+    reason?: string | null;
+  };
   recommendedResume: RecommendedResumeSummary | null;
   coverLetter: boolean;
   /** form fields the filler would type (by name), and the ones left for you at review */
@@ -64,6 +72,7 @@ export function applyReadiness(ap: ApplyPlan): JobApplyReadiness {
       fileName,
       exists: ap.resume.exists,
       ...(ap.resume.resumeSlug ? { resumeSlug: ap.resume.resumeSlug, resumeName: ap.resume.resumeName } : {}),
+      ...(ap.resume.reason ? { reason: ap.resume.reason } : {}),
     },
     recommendedResume: ap.recommendedResume,
     coverLetter: ap.coverLetter,

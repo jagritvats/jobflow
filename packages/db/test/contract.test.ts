@@ -379,18 +379,23 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
 
   it("resumes are per tenant, upsert by slug/id, switch default, and persist on match rows", async () => {
     const [t1, t2] = [await newTenant(), await newTenant()];
+    const created = new Date(Date.now() - 60_000);
     const now = new Date();
     const r1 = {
       id: randomUUID(), tenantId: t1, slug: "backend", name: "Backend SDE-2",
       category: "backend" as const, tags: ["java"], targetArchetypes: ["backend" as const],
       skills: ["java", "kafka"], resumeText: "Java backend", resumeLatex: "\\documentclass{article}",
-      resumeFile: null, embedding: [0.1, 0.2], isDefault: true, createdAt: now, updatedAt: now,
+      resumeFile: null, embedding: [0.1, 0.2], isDefault: true, createdAt: created, updatedAt: created,
     };
-    const r2 = { ...r1, id: randomUUID(), slug: "ai", name: "AI Systems", category: "ai" as const, isDefault: false, skills: ["python", "llm"] };
+    const r2 = { ...r1, id: randomUUID(), slug: "ai", name: "AI Systems", category: "ai" as const, isDefault: false, skills: ["python", "llm"], createdAt: now, updatedAt: now };
     const s1 = await repo.saveResume(r1);
     const s2 = await repo.saveResume(r2);
-    // re-saving by slug updates in place
-    await repo.saveResume({ ...r1, id: randomUUID(), name: "Backend Updated" });
+    // re-saving by slug updates in place: same id, original createdAt kept
+    const again = await repo.saveResume({ ...r1, id: randomUUID(), name: "Backend Updated", createdAt: now, updatedAt: now });
+    expect(again.id).toBe(s1.id);
+    // id of one row + slug of another: the slug's row is updated, the id's row is left alone
+    const clash = await repo.saveResume({ ...r2, id: s1.id, slug: "ai", name: "AI Renamed", createdAt: now, updatedAt: now });
+    expect(clash.id).toBe(s2.id);
     // foreign tenant cannot hijack id
     await repo.saveResume({ ...s1, tenantId: t2, slug: "hijack", name: "Hijack" });
 
@@ -399,7 +404,10 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(list1[0]?.slug).toBe("backend");
     expect(list1[0]?.name).toBe("Backend Updated");
     expect(list1[0]?.embedding).toEqual([0.1, 0.2]);
+    expect(iso(list1[0]?.createdAt)).toBe(iso(created));
+    expect(list1[1]?.name).toBe("AI Renamed");
     expect((await repo.getResumeBySlug(t1, "AI"))?.id).toBe(s2.id);
+    expect(await repo.listResumes(t2)).toEqual([]);
 
     await repo.setDefaultResume(t1, s2.id);
     const afterDefault = await repo.listResumes(t1);
@@ -407,11 +415,77 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(afterDefault[0]?.isDefault).toBe(true);
     expect(afterDefault[1]?.isDefault).toBe(false);
 
+    // match rows carry the winning résumé + per-résumé scores + advice
+    const co = await repo.upsertCompany({ name: "Resume Co", nameNorm: `resume-co-${randomUUID()}` });
+    const posting = await repo.upsertPosting(postingFor(co.id, { jdEmbedding: [0.5, 0.5] }));
+    const match: Match = {
+      id: randomUUID(), tenantId: t1, postingId: posting.id, score: 81,
+      scoreBreakdown: { semantic: 0, stackAdjacency: 0, archetype: 0, seniority: 0, location: 0, freshness: 0, salary: 0, sourceTrust: 0.7 },
+      rulePass: true, whyFit: null, gap: null, stackNote: null, levelNote: null, redFlags: [],
+      resumeId: s1.id, resumeSlug: "backend", resumeScores: { backend: 81, ai: 70 },
+      resumeAdvice: {
+        action: "use_as_is", resumeSlug: "backend", resumeName: "Backend Updated", score: 81, runnerUp: null,
+        coveredSkills: ["Go"], addableSkills: [], missingSkills: [], coveragePct: 100, summary: "Apply with backend as-is",
+      },
+      generatedAt: new Date(),
+    };
+    await repo.saveMatches([match]);
+    const [listed] = await repo.listMatches(t1);
+    expect(listed?.resumeId).toBe(s1.id);
+    expect(listed?.resumeSlug).toBe("backend");
+    expect(listed?.resumeScores).toEqual({ backend: 81, ai: 70 });
+    expect(listed?.resumeAdvice?.action).toBe("use_as_is");
+    // feed rows never carry the JD embedding, in either store
+    expect(listed?.posting.jdEmbedding ?? null).toBeNull();
+    expect((await repo.listMatchesForPostings(t1, [posting.id]))[0]?.resumeId).toBe(s1.id);
+
+    // an application and drafts remember the base résumé
+    await repo.upsertApplication({
+      id: randomUUID(), tenantId: t1, postingId: posting.id, status: "saved", appliedVia: null, tailoredResumeUrl: null,
+      resumeVariant: null, baseResumeId: s1.id, answers: {}, submittedAt: null, nextAction: null, nextActionAt: null, outcome: null,
+    });
+    const draft = (base: string | null, content: string) => ({
+      id: randomUUID(), tenantId: t1, postingId: posting.id, baseResumeId: base, kind: "resume_md" as const,
+      prompt: "", content, model: "builtin", inputHash: content, createdAt: new Date(),
+    });
+    await repo.saveGeneration(draft(s1.id, "from backend"));
+    await sleep(5);
+    await repo.saveGeneration(draft(s2.id, "from ai"));
+    await sleep(5);
+    await repo.saveGeneration(draft(null, "from profile"));
+    // per-base slots: switching base never overwrites the other base's draft
+    expect((await repo.getGeneration(t1, posting.id, "resume_md", "", s1.id))?.content).toBe("from backend");
+    expect((await repo.getGeneration(t1, posting.id, "resume_md", "", s2.id))?.content).toBe("from ai");
+    expect((await repo.getGeneration(t1, posting.id, "resume_md", "", null))?.content).toBe("from profile");
+    // omitted base: the newest draft in the slot, whatever its base (legacy callers)
+    expect((await repo.getGeneration(t1, posting.id, "resume_md"))?.content).toBe("from profile");
+    await repo.saveGeneration(draft(s1.id, "from backend v2"));
+    expect((await repo.listGenerations(t1, posting.id)).map((g) => g.content).sort()).toEqual(["from ai", "from backend v2", "from profile"]);
+
     // wrong tenant delete is a no-op
     await repo.deleteResume(t2, s1.id);
     expect(await repo.listResumes(t1)).toHaveLength(2);
+    expect((await repo.listMatchesForPostings(t1, [posting.id]))[0]?.resumeId).toBe(s1.id);
+    // deleting clears the pointers (rows kept) and drops the drafts made from it
     await repo.deleteResume(t1, s1.id);
     expect((await repo.listResumes(t1)).map((r) => r.slug)).toEqual(["ai"]);
+    const m2 = (await repo.listMatchesForPostings(t1, [posting.id]))[0];
+    expect(m2?.resumeId ?? null).toBeNull();
+    expect(m2?.resumeScores).toEqual({ backend: 81, ai: 70 });
+    expect((await repo.getApplicationByPosting(t1, posting.id))?.baseResumeId ?? null).toBeNull();
+    expect((await repo.listGenerations(t1, posting.id)).map((g) => g.content).sort()).toEqual(["from ai", "from profile"]);
+  });
+
+  it("findPostingIdsByPrefix finds active postings by id prefix, capped, without wildcards", async () => {
+    const co = await repo.upsertCompany({ name: "Prefix Co", nameNorm: `prefix-${randomUUID()}` });
+    const p = await repo.upsertPosting(postingFor(co.id));
+    expect(await repo.findPostingIdsByPrefix(p.id.slice(0, 13))).toContain(p.id);
+    expect(await repo.findPostingIdsByPrefix(p.id.slice(0, 13).toUpperCase())).toContain(p.id);
+    expect(await repo.findPostingIdsByPrefix("%")).toEqual([]);
+    expect((await repo.findPostingIdsByPrefix("", 5)).length).toBe(0);
+    expect((await repo.findPostingIdsByPrefix(p.id.slice(0, 1), 1)).length).toBeLessThanOrEqual(1);
+    await repo.retirePostings([p.id]);
+    expect(await repo.findPostingIdsByPrefix(p.id)).toEqual([]);
   });
 
   it("config round-trips the discovery preset, disabled preset feeds and the LLM key", async () => {

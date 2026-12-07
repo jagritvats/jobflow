@@ -250,11 +250,25 @@ export class PgRepository implements Repository {
     const { rows } = await this.q("select * from posting where is_active = true and status = 'active'");
     return rows.map(rowToPosting);
   }
+  async listActivePostingIds(): Promise<string[]> {
+    const { rows } = await this.q<{ id: string }>("select id from posting where is_active = true and status = 'active'");
+    return rows.map((r) => r.id);
+  }
   async countActivePostings(): Promise<number> {
     const { rows } = await this.q<{ n: number }>(
       "select count(*)::int as n from posting where is_active = true and status = 'active'",
     );
     return Number(rows[0]?.n ?? 0);
+  }
+  async findPostingIdsByPrefix(prefix: string, limit = 50): Promise<string[]> {
+    // only hex digits + dashes reach the LIKE pattern, so a ref can't smuggle in % or _
+    const want = prefix.toLowerCase().replace(/[^0-9a-f-]/g, "");
+    if (!want) return [];
+    const { rows } = await this.q<{ id: string }>(
+      "select id from posting where is_active = true and status = 'active' and id::text like $1 order by id limit $2",
+      [`${want}%`, limit],
+    );
+    return rows.map((r) => String(r.id));
   }
   async listPostingsByCompany(companyId: string): Promise<Posting[]> {
     const { rows } = await this.q(
@@ -577,6 +591,8 @@ export class PgRepository implements Repository {
     return rows[0] ? rowToResume(rows[0]) : null;
   }
   async saveResume(r: Resume): Promise<Resume> {
+    // the slug of an existing row wins over r.id (see Repository.saveResume); the upsert never
+    // touches created_at, so the original creation time is kept either way
     const existingBySlug = await this.getResumeBySlug(r.tenantId, r.slug);
     const id = existingBySlug ? existingBySlug.id : r.id;
     if (r.isDefault) {
@@ -732,13 +748,17 @@ export class PgRepository implements Repository {
     postingId: string | null,
     kind: GenerationKind,
     prompt = "",
+    baseResumeId?: string | null,
   ): Promise<Generation | null> {
-    // posting_id is nullable, so match it with `is not distinct from` ($2 may be null).
+    // posting_id / base_resume_id are nullable, so match with `is not distinct from` (may be null);
+    // an omitted base matches any (the newest draft in the slot)
+    const params: unknown[] = [tenantId, postingId, kind, prompt];
+    const baseClause = baseResumeId === undefined ? "" : ` and base_resume_id is not distinct from $${params.push(baseResumeId)}`;
     const { rows } = await this.q(
       `select * from generation
-       where tenant_id = $1 and posting_id is not distinct from $2 and kind = $3 and prompt = $4
+       where tenant_id = $1 and posting_id is not distinct from $2 and kind = $3 and prompt = $4${baseClause}
        order by created_at desc limit 1`,
-      [tenantId, postingId, kind, prompt],
+      params,
     );
     return rows[0] ? rowToGeneration(rows[0]) : null;
   }
@@ -753,10 +773,12 @@ export class PgRepository implements Repository {
     return rows.map(rowToGeneration);
   }
   async saveGeneration(g: Generation): Promise<Generation> {
-    // replace-the-slot (posting_id nullable → can't use ON CONFLICT cleanly)
+    // replace-the-slot (tenant, posting, kind, prompt, base résumé); the nullable columns make
+    // ON CONFLICT awkward, so delete + insert (the unique index from 0025 backs it up)
     await this.q(
-      "delete from generation where tenant_id = $1 and posting_id is not distinct from $2 and kind = $3 and prompt = $4",
-      [g.tenantId, g.postingId, g.kind, g.prompt],
+      `delete from generation where tenant_id = $1 and posting_id is not distinct from $2 and kind = $3 and prompt = $4
+         and base_resume_id is not distinct from $5`,
+      [g.tenantId, g.postingId, g.kind, g.prompt, g.baseResumeId ?? null],
     );
     await this.q(
       `insert into generation (id, tenant_id, posting_id, base_resume_id, kind, prompt, content, model, input_hash)

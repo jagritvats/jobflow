@@ -4,6 +4,7 @@ import { trackApplication } from "@jobflow/service";
 import type { Ctx } from "../context.js";
 import { usage } from "../errors.js";
 import { resolvePosting } from "../refs.js";
+import { baseResumeOption } from "./shared.js";
 
 /**
  * Your application tracker (the CRM). Statuses: saved → drafting → ready → applied →
@@ -53,13 +54,21 @@ export function register(program: Command, ctx: Ctx): void {
     .description("start tracking a posting")
     .argument("<ref>")
     .option("--status <s>", "initial status", "saved")
-    .action(async (ref: string, o: { status: string }) => {
+    .option("--resume <slug>", "the base résumé to apply with (default: the one that scored best for this job)")
+    .action(async (ref: string, o: { status: string; resume?: string }) => {
       const status = parseStatus(o.status);
+      const base = await baseResumeOption(ctx, o.resume);
       const { posting } = await resolvePosting(ctx, ref);
       const repo = await ctx.repo();
       const existing = await repo.getApplicationByPosting(ctx.tenantId, posting.id);
-      const app = await trackApplication(repo, ctx.tenantId, posting.id, existing ? {} : { status });
-      ctx.out.emit(app, () => ctx.out.ok(`${existing ? "Already tracking" : "Tracking"} ${posting.title} · ${posting.companyName} (${app.status})`));
+      const app = await trackApplication(repo, ctx.tenantId, posting.id, {
+        ...(existing ? {} : { status }),
+        ...(base ? { baseResumeId: base.id } : {}),
+      });
+      ctx.out.emit(app, () => {
+        ctx.out.ok(`${existing ? "Already tracking" : "Tracking"} ${posting.title} · ${posting.companyName} (${app.status})`);
+        if (base) ctx.out.line(`  résumé: ${ctx.out.bold(base.slug)} (${base.name}) — \`jobflow apply\` attaches its file`);
+      });
     });
 
   t.command("status")
@@ -67,10 +76,16 @@ export function register(program: Command, ctx: Ctx): void {
     .argument("<ref>")
     .argument("<status>")
     .option("--note <text>", "a note (e.g. who you heard from, the outcome)")
-    .action(async (ref: string, s: string, o: { note?: string }) => {
+    .option("--resume <slug>", "record which base résumé this application uses")
+    .action(async (ref: string, s: string, o: { note?: string; resume?: string }) => {
       const status = parseStatus(s);
+      const base = await baseResumeOption(ctx, o.resume);
       const { posting } = await resolvePosting(ctx, ref);
-      const app = await trackApplication(await ctx.repo(), ctx.tenantId, posting.id, { status, ...(o.note != null ? { outcome: o.note } : {}) });
+      const app = await trackApplication(await ctx.repo(), ctx.tenantId, posting.id, {
+        status,
+        ...(o.note != null ? { outcome: o.note } : {}),
+        ...(base ? { baseResumeId: base.id } : {}),
+      });
       ctx.out.emit(app, () => {
         ctx.out.ok(`${posting.title} · ${posting.companyName}: ${app.status}`);
         if (status === "applied") ctx.out.hint(`Plan the follow-up: jobflow track next ${ref.replace(/^#/, "")} "follow up" --due ${inDays(7)}`);

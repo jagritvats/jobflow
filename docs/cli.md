@@ -16,7 +16,9 @@ in a data directory you own (`~/.jobflow` by default).
 - [Scripting: `--json` and exit codes](#scripting---json-and-exit-codes)
 
 Task-oriented guides: [Daily workflow](guides/daily-workflow.md) ·
-[Résumé & profile](guides/resume-and-profile.md) · [Search & discovery](guides/search-and-discovery.md) ·
+[Résumé & profile](guides/resume-and-profile.md) · [Several résumés](guides/several-resumes.md) ·
+[Knowledge base](guides/knowledge-base.md) · [Feed size & filters](guides/feed-size-and-filters.md) ·
+[Search & discovery](guides/search-and-discovery.md) ·
 [Applying](guides/apply.md) · [Troubleshooting](guides/troubleshooting.md).
 
 ## Install
@@ -169,6 +171,48 @@ pnpm jobflow evidence add --project "Example Corp" --headline "Built a Go ingest
 pnpm jobflow evidence rm 2                          # by number, id or id prefix
 ```
 
+### `jobflow resumes`
+
+Several base résumés (backend, ai, platform…): every job is scored against each one and
+ranked by the best, with advice on which to send. Optional; with none, jobs are scored
+against your profile's résumé. The full story is in [Several résumés](guides/several-resumes.md).
+
+```bash
+pnpm jobflow resumes                                   # list: slug, name, category, default, words / page fit, skills, source
+pnpm jobflow resumes add ./cv-ai.pdf --as ai --name "Applied AI" --category ai --roles data_ml,backend
+pnpm jobflow resumes add ./cv-backend.pdf --as backend --default --rerank
+pnpm jobflow resumes import-workspace ./seed.json [--include-company] [--rerank]
+pnpm jobflow resumes show ai                           # metadata, skills, one-page lint, text preview
+pnpm jobflow resumes default ai
+pnpm jobflow resumes rm platform
+```
+
+`add` is an alias of `import` (PDF, DOCX, LaTeX, Markdown, text; the file is kept to attach to
+forms). `--rerank` re-scores your feed at once; otherwise run `jobflow rank`. A Resume
+Workspace `seed.json` import brings text and LaTeX, not a file to attach.
+
+### `jobflow kb`
+
+Your knowledge base: long-form notes (the full experience story, projects, an answer bank)
+and wording rules. Every draft gets the enabled rules whole and the note sections relevant
+to its job. The format and how drafts use it are in [Knowledge base](guides/knowledge-base.md).
+
+```bash
+pnpm jobflow kb                                # list (number, title, rules / off, size, id)
+pnpm jobflow kb import ./notes                 # a folder of .md / .txt, or files; `add` is an alias
+pnpm jobflow kb import ./voice.md --rules      # wording rules: always followed, never quoted
+pnpm jobflow kb import ./drafts --off --tags wip
+pnpm jobflow kb show 2
+pnpm jobflow kb off 2                          # keep it, stop using it in drafts (`on` undoes)
+pnpm jobflow kb rules 2 [--notes]              # make it rules (or notes again)
+pnpm jobflow kb rm 2
+pnpm jobflow kb preview 3                      # what a draft for job 3 gets: rules + note sections
+```
+
+Files may start with front matter (`title`, `tags`, `kind: rules`, `enabled: false`).
+Re-importing a file with the same name updates it in place. Earlier drafts then read as
+stale; regenerate with `jobflow tailor <job> --force`.
+
 ### `jobflow config`
 
 ```bash
@@ -182,6 +226,7 @@ pnpm jobflow config set automation.rate human        # human (default) | fast
 pnpm jobflow config set discovery.presets us,eu-uk
 pnpm jobflow config set display.currency USD         # show pay in: auto (home currency) | none | USD, EUR, INR, …
 pnpm jobflow config set display.payPeriod month      # the converted figure per year (default) | month
+pnpm jobflow config set feed.size 150                # cards per web feed page, 10–500 (default 80); every posting is still scored
 pnpm jobflow config get llm.key                      # ••••abcd
 pnpm jobflow config unset llm.key
 ```
@@ -285,7 +330,8 @@ Progress goes to stderr, so stdout stays data:
   stdout is still one summary document: the poll stats plus `status`, `newPostings`,
   `newMatches` (score 60+), `strongMatches` and the whole `run` (steps, counts, errors).
 
-The summary says how many new matches score 60 or more for you. Ctrl-C cancels cleanly: no
+The summary says how many new matches score 60 or more for you, and how many postings are
+ranked for you in all (a true count, however large the corpus). Ctrl-C cancels cleanly: no
 new boards start, everything fetched is kept and ranked, nothing is retired from the partial
 run, and the exit code is 130. A second Ctrl-C quits at once. The run is recorded in your
 data, so the web app's **Sources → Recent syncs** shows terminal syncs too.
@@ -303,9 +349,17 @@ pnpm jobflow feed                          # top 20
 pnpm jobflow feed -n 50 --min-score 70 --format table
 pnpm jobflow feed --search go-remote       # through a saved search (hidden counts shown)
 pnpm jobflow feed --preset india           # only #india roles
+pnpm jobflow feed --resume ai              # only roles your "ai" base résumé won
+pnpm jobflow feed --advice close_call      # by résumé advice: use_as_is | tailor | gap | close_call
 pnpm jobflow feed --no-diversify           # strictly by score (see below)
 pnpm jobflow show 3 [--jd]                 # details, fit, tracker status, drafts, "ready?" + next commands
 ```
+
+With several [base résumés](guides/several-resumes.md), each card names the winner
+(`best: ai`), or `close call: ai or backend` when the top two score within 2 points.
+`show` prints every résumé's score (`Best: ai · 81 (backend 78)`), the advice, what tailoring
+can pull in from your other material and what's missing from all of it. The web app's page
+size and its filters are in [Feed size and filters](guides/feed-size-and-filters.md).
 
 By default no single company fills the page: at most 3 of its jobs in any 20 cards, the rest
 following further down — but a held-back job never lands below jobs scoring more than 12
@@ -330,8 +384,11 @@ pnpm jobflow tailor 1 --kind answer --question "Describe a hard bug you fixed"
 ```
 
 Kinds: `resume`, `resume-md`, `resume-latex`, `cover`, `why-here`, `problem`, `about`,
-`answer`. Drafts are cached and marked stale when your profile, evidence, model or the
-posting changes; `--force` regenerates.
+`answer`. Drafts are cached and marked stale when your profile, evidence, knowledge base,
+model or the posting changes; `--force` regenerates. `--base <slug>` tailors from a given
+base résumé (default: the job's winning one). Every draft rests on your base résumé,
+Evidence Bank, [knowledge base](guides/knowledge-base.md) and declared skills: it may swap
+your own knowledge-base or evidence work in for a weaker line, never invent it.
 
 Without a model (the default offline `echo` provider), résumés fall back to a deterministic
 template built from your own résumé and are labelled **builtin**; cover letters and answers
@@ -352,7 +409,15 @@ application only — tailoring role B never replaces role A's file.
 pnpm jobflow apply 1           # dry run: form URL, résumé file, cover letter, field-by-field plan
 pnpm jobflow apply 1 --open    # open the form in your default browser
 pnpm jobflow apply 1 --fill    # pre-fill it in a local browser, then STOP for your review
+pnpm jobflow apply 1 --resume backend   # attach your "backend" base résumé's file (remembered for this application)
 ```
+
+The dry run names the résumé file it will attach and where it comes from: this role's
+tailored PDF, a base résumé (`base résumé "ai"`), or your profile's file. By default that is
+the job's winning base résumé; `--resume <slug>` picks another and saves the choice on the
+application, so `--fill` attaches the same file. When nothing can be attached it says why
+(for example, the chosen résumé has text but no file) instead of quietly attaching a
+different résumé. The order is in [Several résumés](guides/several-resumes.md#which-file-gets-attached).
 
 ![jobflow apply — the dry run](screenshots/cli-apply.png)
 
@@ -375,13 +440,15 @@ application **applied**.
 pnpm jobflow track                                  # list, next actions first (numbers are refs)
 pnpm jobflow track list --status interviewing
 pnpm jobflow track add 3
+pnpm jobflow track add 3 --resume ai                 # and record which base résumé you apply with
 pnpm jobflow track status 2 applied
 pnpm jobflow track status 2 interviewing --note "Onsite next week"
 pnpm jobflow track next 2 "Send take-home" --due 2026-12-01
 ```
 
 Statuses: `saved drafting ready applied screening interviewing offer rejected withdrawn
-ghosted`.
+ghosted`. `track add` and `track status` take `--resume <slug>` to record the base résumé
+for that application (the one `jobflow apply` then attaches).
 
 ### `jobflow doctor`
 
@@ -423,7 +490,8 @@ claude mcp add jobflow -- node /path/to/jobflow/apps/cli/bin/jobflow.mjs mcp
 Serves JobFlow to AI agents (Claude Code, Claude Desktop, any MCP client) over the Model
 Context Protocol on stdin/stdout. Your MCP client starts it; you don't run it by hand. It
 offers tools for search, the ranked feed, one job in full, saved searches, the tracker, a
-dry-run apply plan and grounded drafts, plus two prompts and two resources. Nothing it exposes
+dry-run apply plan, grounded drafts, your base résumés and your knowledge base (titles only),
+plus two prompts and two resources. Nothing it exposes
 fills or sends a form: to pre-fill, you run `jobflow apply <id> --fill` yourself.
 
 It uses the same data as every other command (`--data-dir`, `--store`, `DATABASE_URL`). Since

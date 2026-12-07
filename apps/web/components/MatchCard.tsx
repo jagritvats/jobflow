@@ -1,39 +1,83 @@
-import { memo } from "react";
+"use client";
+
+import { memo, useId, useState } from "react";
 import type { FeedCard } from "@/lib/feed";
-import { ageText, experienceText, locationText, payText, roleText, sourceLabel } from "@/lib/cardText";
+import {
+  RESUME_ACTION_PILL,
+  ageText,
+  closeCallText,
+  experienceText,
+  locationText,
+  payText,
+  resumeActionTone,
+  resumeScoreLine,
+  roleText,
+  sourceLabel,
+  type ResumeLabelSource,
+} from "@/lib/cardText";
 import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
-import { Badge, Icon, ScoreRing, type Tone } from "@/components/ui";
+import { Badge, Icon, ScoreRing } from "@/components/ui";
 import { skillText } from "@jobflow/core";
 
 const TIER3 = new Set(["naukri", "ambitionbox", "glassdoor", "linkedin"]);
+const NO_RESUMES: readonly ResumeLabelSource[] = [];
 
-const RESUME_ACTION_PILL: Record<"use_as_is" | "tailor" | "gap", string> = {
-  use_as_is: "as-is",
-  tailor: "tailor",
-  gap: "gap",
-};
-
-function resumeActionTone(action?: "use_as_is" | "tailor" | "gap"): Tone {
-  if (action === "use_as_is") return "good";
-  if (action === "tailor") return "info";
-  if (action === "gap") return "warn";
-  return "accent";
-}
-
-function resumeTooltip(best: NonNullable<FeedCard["bestResume"]>): string {
-  const scoresLine = Object.entries(best.scores)
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([slug, score]) => `${slug} ${score}`)
-    .join(" · ");
-  const parts = [best.advice?.summary, scoresLine].filter(Boolean);
-  return parts.join(" — ") || `Best résumé: ${best.name}`;
+/**
+ * "Best with Backend SDE-2 · 82 (AI / LLM 79, Startup 71)" — every per-résumé score inline,
+ * the advice as a pill (as-is / tailor / gap / close call). The summary adds the "why" on hover.
+ */
+function ResumeLine({ best, resumes }: { best: NonNullable<FeedCard["bestResume"]>; resumes: readonly ResumeLabelSource[] }) {
+  const line = resumeScoreLine(best, resumes);
+  const close = closeCallText(best, resumes);
+  const action = best.advice?.action as string | undefined;
+  return (
+    <p className="match__resume" title={best.advice?.summary || undefined}>
+      {action && (
+        <Badge tone={resumeActionTone(action)} className="match__resume-pill">
+          {RESUME_ACTION_PILL[action] ?? action}
+        </Badge>
+      )}
+      {close ? (
+        <span className="match__resume-text">
+          {close}
+          <span className="match__resume-scores">
+            {" "}
+            ({line.bestLabel} <span className="num">{line.bestScore}</span>
+            {line.others.map((o) => (
+              <span key={o.slug}>
+                , {o.label} <span className="num">{o.score}</span>
+              </span>
+            ))}
+            )
+          </span>
+        </span>
+      ) : (
+        <span className="match__resume-text">
+          Best with <b>{line.bestLabel}</b> · <span className="num">{line.bestScore}</span>
+          {line.others.length > 0 && (
+            <span className="match__resume-scores">
+              {" "}
+              (
+              {line.others.map((o, i) => (
+                <span key={o.slug}>
+                  {i > 0 ? ", " : ""}
+                  {o.label} <span className="num">{o.score}</span>
+                </span>
+              ))}
+              )
+            </span>
+          )}
+        </span>
+      )}
+    </p>
+  );
 }
 
 /*
  * One job in a list (Jobs, Search) — the card is the product. Scan path, top to bottom:
  * score → title (opens the Job page, the hub for deciding and acting) → company · location →
  * honesty badges (freshness, source, trust, YoE asked, pay — an estimate is always marked as
- * one) → stack/level notes → red flags → skills → quick actions (Save, Hide, Tailor, Apply →
+ * one) → best résumé + every résumé's score → stack/level notes → red flags → skills → quick actions (Save, Hide, Tailor, Apply →
  * the Job page's apply checklist). Unscored cards (before onboarding) show no score and no
  * fit judgement. Nothing the scorer knows about a caveat hides behind a hover; tooltips only
  * add the "why".
@@ -49,8 +93,11 @@ export const MatchCard = memo(function MatchCard({
   onMarkApplied,
   onInvalidate,
   moreAtCompany = 0,
+  resumes = NO_RESUMES,
 }: {
   card: FeedCard & { inFeed?: boolean };
+  /** the tenant's base résumés: labels for the per-résumé scores, choices for "applied with" */
+  resumes?: readonly ResumeLabelSource[];
   /** this company's cards further down the list (the spread or the page put them there) */
   moreAtCompany?: number;
   index: number;
@@ -62,10 +109,25 @@ export const MatchCard = memo(function MatchCard({
   userYoe?: number | null;
   onSave?: (card: FeedCard) => void;
   onHide?: (card: FeedCard) => void;
-  onMarkApplied?: (card: FeedCard) => void;
+  /** `baseResumeId`: the résumé the person says they applied with (undefined = the recommended one) */
+  onMarkApplied?: (card: FeedCard, baseResumeId?: string) => void;
   /** only in the "Reported" collection: restore a listing marked invalid */
   onInvalidate?: (card: FeedCard) => void;
 }) {
+  // "mark applied" asks which résumé went out when there's more than one to choose from
+  const [picking, setPicking] = useState(false);
+  const [appliedWith, setAppliedWith] = useState<string>("");
+  const pickId = useId();
+  const startMarkApplied = () => {
+    if (!onMarkApplied) return;
+    if (resumes.length < 2) return onMarkApplied(card);
+    setAppliedWith(card.bestResume?.id ?? resumes[0]?.id ?? "");
+    setPicking(true);
+  };
+  const confirmMarkApplied = () => {
+    setPicking(false);
+    onMarkApplied?.(card, appliedWith || undefined);
+  };
   const geoBad = card.location.remoteGeo === "us_only" || card.location.remoteGeo === "eu_only";
   const locUncertain = card.location.confidence < 0.5;
   const locText = locationText(card);
@@ -172,18 +234,6 @@ export const MatchCard = memo(function MatchCard({
               asks {exp}
             </Badge>
           )}
-          {scored && card.bestResume && (
-            <Badge
-              tone={resumeActionTone(card.bestResume.advice?.action)}
-              className="match__resume-badge"
-              title={resumeTooltip(card.bestResume)}
-            >
-              <span>best: {card.bestResume.slug}</span>
-              {card.bestResume.advice && (
-                <span className="match__resume-pill">{RESUME_ACTION_PILL[card.bestResume.advice.action]}</span>
-              )}
-            </Badge>
-          )}
           {card.comp && pay && (
             salaryLinks ? (
               <a
@@ -212,6 +262,8 @@ export const MatchCard = memo(function MatchCard({
             )
           )}
         </div>
+
+        {scored && card.bestResume && <ResumeLine best={card.bestResume} resumes={resumes} />}
 
         {(card.stackNote || card.levelNote) && (
           <dl className="match__notes">
@@ -303,16 +355,46 @@ export const MatchCard = memo(function MatchCard({
               <span className="btn__text">{card.archived ? "unhide" : "hide"}</span>
             </button>
           )}
-          {onMarkApplied && !card.applied && (
+          {onMarkApplied && !card.applied && !picking && (
             <button
               type="button"
               className="btn btn--ghost btn--sm"
-              onClick={() => onMarkApplied(card)}
+              onClick={startMarkApplied}
               title="Record that you submitted an application for this role"
             >
               <Icon name="check" size={14} />
               <span className="btn__text">mark applied</span>
             </button>
+          )}
+          {onMarkApplied && !card.applied && picking && (
+            <div className="applied-with" role="group" aria-label={`Mark “${card.title}” applied`}>
+              <label className="applied-with__label" htmlFor={pickId}>
+                applied with
+              </label>
+              <select
+                id={pickId}
+                className="select applied-with__select"
+                value={appliedWith}
+                onChange={(e) => setAppliedWith(e.target.value)}
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setPicking(false);
+                }}
+              >
+                {resumes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {`${r.name}${r.id === card.bestResume?.id ? " (recommended)" : ""}`}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="btn btn--secondary btn--sm" onClick={confirmMarkApplied}>
+                <Icon name="check" size={14} />
+                <span className="btn__text">mark applied</span>
+              </button>
+              <button type="button" className="btn btn--ghost btn--sm" onClick={() => setPicking(false)} aria-label="Cancel">
+                <Icon name="x" size={14} />
+              </button>
+            </div>
           )}
           {onInvalidate && card.invalidated && (
             <button type="button" className="btn btn--ghost btn--sm btn--danger-quiet" onClick={() => onInvalidate(card)} title="Restore this listing">

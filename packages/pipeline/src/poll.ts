@@ -205,11 +205,14 @@ export async function pollAll(repo: Repository, opts: PollOptions = {}): Promise
   // on local/web syncs too, then re-price postings that state no pay (§11.4). Never fails the poll.
   emit({ type: "phase", phase: "process", state: "start" });
   try {
+    // the active corpus, loaded ONCE for the whole phase (it was read up to 4 times, each a
+    // full copy with embeddings); nothing below rewrites stated pay, so one read stays valid
+    const active = await repo.listActivePostings();
     if (opts.refreshFx !== false) {
-      await refreshSalaryBenchmarks(repo).catch(() => {});
+      await refreshSalaryBenchmarks(repo, { active }).catch(() => {});
     }
-    await ensureSalaryCalibration(repo).catch(() => {});
-    stats.salaryEstimated = (await estimatePostingSalaries(repo)).estimated;
+    await ensureSalaryCalibration(repo, { postings: active }).catch(() => {});
+    stats.salaryEstimated = (await estimatePostingSalaries(repo, { postings: active })).estimated;
   } catch (e) {
     stats.errors.push(`salary estimate: ${(e as Error).message}`);
     emit({ type: "error", source: "pay estimates", message: (e as Error).message });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -103,6 +104,8 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
         "jobflow_status",
         "list_applications",
         "list_jobs",
+        "list_knowledge",
+        "list_resumes",
         "list_saved_searches",
         "prepare_application",
         "run_saved_search",
@@ -121,7 +124,7 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
       expect(typeof t.annotations?.openWorldHint, t.name).toBe("boolean");
     }
     const ann = Object.fromEntries(tools.map((t) => [t.name, t.annotations!]));
-    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
+    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications", "list_resumes", "list_knowledge"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
     for (const n of ["track_application", "save_search", "sync_sources", "draft_document", "prepare_application"]) expect(ann[n]!.readOnlyHint, n).toBe(false);
     for (const n of ["search_jobs", "sync_sources", "run_saved_search"]) expect(ann[n]!.openWorldHint, n).toBe(true);
     expect(ann.list_jobs!.openWorldHint).toBe(false);
@@ -365,6 +368,41 @@ describe("resources", () => {
   });
 });
 
+describe("list_knowledge", () => {
+  it("lists titles, kind and on/off with no bodies; with a job id, what its drafts would draw on", async () => {
+    const { client, repo, tenantId, postings } = await fixture();
+    const empty = await call(client, "list_knowledge");
+    expect(empty.isError).toBeFalsy();
+    expect(empty.structuredContent.docs).toEqual([]);
+    expect(text(empty)).toMatch(/knowledge base is empty/);
+
+    const BODY = "## Ledger rewrite\nMoved the fictional Example Corp ledger to Kafka and PostgreSQL with idempotent writes.";
+    await repo.saveKnowledge({ id: randomUUID(), tenantId, title: "Projects", body: BODY, tags: ["backend"], kind: "notes", enabled: true, sourceKey: "file:projects.md", updatedAt: new Date() });
+    await repo.saveKnowledge({ id: randomUUID(), tenantId, title: "Voice", body: "Plain verbs. No superlatives.", tags: [], kind: "rules", enabled: true, sourceKey: null, updatedAt: new Date() });
+    await repo.saveKnowledge({ id: randomUUID(), tenantId, title: "Private draft", body: "Not for drafts yet.", tags: [], kind: "notes", enabled: false, sourceKey: null, updatedAt: new Date() });
+
+    const r = await call(client, "list_knowledge");
+    expect(r.isError).toBeFalsy();
+    const docs = r.structuredContent.docs as Array<{ title: string; kind: string; enabled: boolean; chars: number }>;
+    expect(docs.map((d) => d.title).sort()).toEqual(["Private draft", "Projects", "Voice"]);
+    expect(docs.find((d) => d.title === "Voice")).toMatchObject({ kind: "rules", enabled: true });
+    expect(docs.find((d) => d.title === "Private draft")).toMatchObject({ enabled: false });
+    expect(docs.find((d) => d.title === "Projects")!.chars).toBe(BODY.length);
+    expect(r.structuredContent.forJob).toBeNull();
+    // titles only: no body reaches the agent through this tool
+    expect(JSON.stringify(r.structuredContent)).not.toContain("idempotent writes");
+    expect(text(r)).toMatch(/3 document\(s\), 2 used in drafts \(1 rules\)/);
+
+    const ledger = postings[0]!; // the Kafka / PostgreSQL ledger role
+    const forJob = await call(client, "list_knowledge", { id: ledger.id });
+    expect(forJob.isError).toBeFalsy();
+    expect(forJob.structuredContent.forJob.posting.id).toBe(ledger.id);
+    expect(forJob.structuredContent.forJob.rules).toEqual(["Voice"]);
+    expect(forJob.structuredContent.forJob.notes.every((n: { title: string }) => n.title !== "Private draft")).toBe(true);
+    expect(JSON.stringify(forJob.structuredContent)).not.toContain("idempotent writes");
+  });
+});
+
 describe("search_jobs (fake adapter — no network)", () => {
   const fake: SourceAdapter = {
     source: "remotive",
@@ -580,7 +618,8 @@ describe("multi-résumé profiles", () => {
     expect(aiJob.bestResume).toBeDefined();
     expect(aiJob.bestResume.slug).toBe("ai");
     expect(aiJob.bestResume.scores.ai).toBeGreaterThanOrEqual(aiJob.bestResume.scores.backend);
-    expect(text(list)).toContain("resume: best ai");
+    expect(["use_as_is", "tailor", "gap", "close_call"]).toContain(aiJob.bestResume.action);
+    expect(text(list)).toMatch(/resume: (best ai|close call: ai or backend)/);
 
     const detail = await call(client, "get_job", { id: aiPosting.id });
     expect(detail.isError).toBeFalsy();
@@ -592,6 +631,42 @@ describe("multi-résumé profiles", () => {
     expect(prep.isError).toBeFalsy();
     expect(prep.structuredContent.recommendedResume).toMatchObject({ slug: "ai", name: "Applied AI Engineer" });
     expect(text(prep)).toContain("Recommended résumé: ai");
+  });
+
+  it("list_resumes lists label, slug, default, file and skills count — no résumé text", async () => {
+    const { client } = await multiFixture();
+    const r = await call(client, "list_resumes");
+    expect(r.isError).toBeFalsy();
+    const resumes = r.structuredContent.resumes as Array<{ slug: string; label: string; isDefault: boolean; hasFile: boolean; skillsCount: number }>;
+    expect(resumes.map((x) => x.slug).sort()).toEqual(["ai", "backend"]);
+    expect(resumes.find((x) => x.slug === "backend")).toMatchObject({ label: "Backend Systems", isDefault: true, hasFile: false });
+    expect(resumes.find((x) => x.slug === "backend")!.skillsCount).toBeGreaterThan(0);
+    expect(resumes.find((x) => x.slug === "ai")).toMatchObject({ label: "Applied AI Engineer", isDefault: false, hasFile: false });
+    expect(text(r)).toContain("backend: Backend Systems (default)");
+    expect(JSON.stringify(r.structuredContent)).not.toContain("idempotent Java and Kafka ledger");
+  });
+
+  it("prepare_application takes a résumé slug, records it on the application, and says why nothing can be attached", async () => {
+    const { client, repo, tenantId, aiPosting } = await multiFixture();
+    const prep = await call(client, "prepare_application", { id: aiPosting.id, resume: "backend" });
+    expect(prep.isError).toBeFalsy();
+    // the choice is saved, so `jobflow apply --fill` attaches the same file
+    const backend = (await repo.listResumes(tenantId)).find((r) => r.slug === "backend")!;
+    expect((await repo.getApplicationByPosting(tenantId, aiPosting.id))?.baseResumeId).toBe(backend.id);
+    expect(text(prep)).toContain('Saved "backend" as this application\'s résumé');
+    // neither résumé has a file (and the sample profile has none) → nothing to attach, still a dry run
+    expect(prep.structuredContent.resume.source).toBe("none");
+    expect(prep.structuredContent.resume.path).toBeNull();
+    expect(prep.structuredContent.missing.map((m: { gap: string }) => m.gap)).toContain("resume");
+    const reason = prep.structuredContent.resume.reason;
+    expect(reason === null || reason === undefined || typeof reason === "string").toBe(true);
+    if (typeof reason === "string") expect(text(prep)).toContain(reason);
+    expect(text(prep)).toMatch(/Nothing was opened, filled or sent/);
+
+    const bad = await call(client, "prepare_application", { id: aiPosting.id, resume: "nope" });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toMatch(/No base résumé matches "nope"/);
+    expect(text(bad)).toMatch(/ai, backend|backend, ai/);
   });
 
   it("draft_document and tailor_application accept base_resume and project it into generation / prompt", async () => {

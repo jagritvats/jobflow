@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ResumeCategory } from "@jobflow/core";
 import type { ResumeSummaryDTO } from "@jobflow/service";
 import { Badge, Banner, Button } from "./ui";
@@ -37,7 +37,69 @@ export function ResumesManager({ initialResumes }: { initialResumes: ResumeSumma
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null);
 
+  // inline editor: rename the label, edit the text / LaTeX (loaded on demand — the list carries summaries only)
+  const [editing, setEditing] = useState<{
+    id: string;
+    name: string;
+    resumeText: string;
+    resumeLatex: string;
+    orig: { name: string; resumeText: string; resumeLatex: string };
+    showLatex: boolean;
+  } | null>(null);
+  const editorId = useId();
+
   const say = (text: string, bad = false) => setNotice({ text, bad });
+
+  async function openEditor(r: ResumeSummaryDTO) {
+    if (editing?.id === r.id) return setEditing(null);
+    setBusy(`load:${r.id}`);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/resumes/${encodeURIComponent(r.id)}`, { cache: "no-store" });
+      const body = (await res.json().catch(() => ({}))) as { resumeText?: string; resumeLatex?: string; error?: string };
+      if (!res.ok) return say(body.error ?? "Couldn't open that résumé.", true);
+      const orig = { name: r.name, resumeText: body.resumeText ?? "", resumeLatex: body.resumeLatex ?? "" };
+      setEditing({ id: r.id, ...orig, orig, showLatex: !!orig.resumeLatex.trim() });
+    } catch (e) {
+      say((e as Error).message || "Couldn't open that résumé.", true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveEditor() {
+    if (!editing) return;
+    const name = editing.name.trim();
+    if (!name) return say("A résumé needs a name.", true);
+    const patch: Record<string, string> = {};
+    if (name !== editing.orig.name) patch.name = name;
+    if (editing.resumeText !== editing.orig.resumeText) patch.resumeText = editing.resumeText;
+    if (editing.resumeLatex !== editing.orig.resumeLatex) patch.resumeLatex = editing.resumeLatex;
+    if (Object.keys(patch).length === 0) {
+      setEditing(null);
+      return say("No changes to save.");
+    }
+    const contentChanged = "resumeText" in patch || "resumeLatex" in patch;
+    setBusy(`edit:${editing.id}`);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/resumes/${encodeURIComponent(editing.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        // new text changes every job's score against it: re-rank in the same request (as an upload does)
+        body: JSON.stringify({ ...patch, ...(contentChanged ? { rerank: true } : {}) }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { resumes?: ResumeSummaryDTO[]; error?: string };
+      if (!res.ok) return say(body.error ?? "Couldn't save the résumé.", true);
+      if (body.resumes) setResumes(body.resumes);
+      setEditing(null);
+      say(contentChanged ? `Saved “${name}” and re-ranked your jobs.` : `Renamed to “${name}”.`);
+    } catch (e) {
+      say((e as Error).message || "Couldn't save the résumé.", true);
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function uploadVariant(file: File) {
     setBusy("upload");
@@ -126,6 +188,7 @@ export function ResumesManager({ initialResumes }: { initialResumes: ResumeSumma
       const body = (await res.json().catch(() => ({}))) as { resumes?: ResumeSummaryDTO[]; error?: string };
       if (!res.ok) return say(body.error ?? "Couldn't delete résumé.", true);
       if (body.resumes) setResumes(body.resumes);
+      if (editing?.id === r.id) setEditing(null);
       say(`Deleted “${r.name}” and re-ranked your jobs.`);
     } finally {
       setBusy(null);
@@ -213,6 +276,18 @@ export function ResumesManager({ initialResumes }: { initialResumes: ResumeSumma
                   </div>
                 </div>
                 <div className="resumes-item__actions">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon="pencil"
+                    disabled={busy !== null}
+                    aria-expanded={editing?.id === r.id}
+                    aria-controls={`${editorId}-${r.id}`}
+                    onClick={() => void openEditor(r)}
+                    title="Rename it, or edit its text / LaTeX"
+                  >
+                    {busy === `load:${r.id}` ? "opening…" : editing?.id === r.id ? "Close" : "Edit"}
+                  </Button>
                   {!r.isDefault && (
                     <Button
                       size="sm"
@@ -233,6 +308,60 @@ export function ResumesManager({ initialResumes }: { initialResumes: ResumeSumma
                     {busy === `delete:${r.id}` ? "deleting…" : "Delete"}
                   </Button>
                 </div>
+                {editing?.id === r.id && (
+                  <div className="kb-editor resume-editor" id={`${editorId}-${r.id}`}>
+                    <div className="field-row">
+                      <label>
+                        name
+                        <input
+                          value={editing.name}
+                          onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                          disabled={busy !== null}
+                          maxLength={160}
+                        />
+                      </label>
+                    </div>
+                    <label className="kb-editor__body">
+                      <span className="kb-editor__label">
+                        text <span className="hint">(what jobs are scored against; skills are re-read from it)</span>
+                      </span>
+                      <textarea
+                        className="textarea textarea--mono"
+                        rows={14}
+                        value={editing.resumeText}
+                        onChange={(e) => setEditing({ ...editing, resumeText: e.target.value })}
+                        disabled={busy !== null}
+                      />
+                    </label>
+                    {editing.showLatex ? (
+                      <label className="kb-editor__body">
+                        <span className="kb-editor__label">
+                          LaTeX source <span className="hint">(used for LaTeX tailoring; the preamble is kept as is)</span>
+                        </span>
+                        <textarea
+                          className="textarea textarea--mono"
+                          rows={14}
+                          value={editing.resumeLatex}
+                          onChange={(e) => setEditing({ ...editing, resumeLatex: e.target.value })}
+                          disabled={busy !== null}
+                          spellCheck={false}
+                        />
+                      </label>
+                    ) : (
+                      <Button size="sm" variant="ghost" icon="plus" onClick={() => setEditing({ ...editing, showLatex: true })} disabled={busy !== null}>
+                        Add LaTeX source
+                      </Button>
+                    )}
+                    <div className="kb-editor__actions">
+                      <Button size="sm" variant="primary" onClick={() => void saveEditor()} disabled={busy !== null}>
+                        {busy === `edit:${r.id}` ? "saving…" : "Save"}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setEditing(null)} disabled={busy !== null}>
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </li>
             );
           })}

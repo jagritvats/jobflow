@@ -44,7 +44,8 @@ export async function narratorFor(repo: Repository, llm: LlmProvider | undefined
   return {
     model: llm.name,
     top,
-    narrate: (posting, prior) => rerankMatch(llm, profile, evidence, { posting, priorNotes: prior }),
+    // the winning résumé's view of the candidate when the ranker passes one (multi-résumé)
+    narrate: (posting, prior, ctx) => rerankMatch(llm, ctx?.profile ?? profile, evidence, { posting, priorNotes: prior }),
   };
 }
 
@@ -139,7 +140,7 @@ export async function runCloudJob(repo: Repository, job: Job, ctx: JobCtx): Prom
         ids = (await repo.listPostingsByCompany(companyId)).map((p) => p.id);
       }
       if (ids.length === 0) {
-        ids = (await repo.listActivePostings()).map((p) => p.id);
+        ids = await repo.listActivePostingIds();
       }
       const stats = await recheckPostings(repo, ids, { embedder: ctx.embedder });
       return { ...stats };
