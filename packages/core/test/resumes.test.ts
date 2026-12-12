@@ -215,10 +215,12 @@ describe("multi-résumé scoring & advice", () => {
     const res = scorePostingMulti(job, makeProfile(), resumes);
     const idx = buildCandidateSkillIndex(resumes, [], []);
     const advice = recommendResume(job, res.winningResume!, resumes, res.resumeScores, idx);
+    // the Kubernetes must-have makes the platform résumé the winner; Java lives on the backend one
+    expect(res.winningResume!.slug).toBe("platform");
     expect(advice.action).toBe("gap");
     expect(advice.missingSkills).toContain("Rust");
-    expect(advice.addableSkills).toContain("Kubernetes");
-    expect(advice.summary).toMatch(/tailoring can add .*Kubernetes/i);
+    expect(advice.addableSkills).toContain("Java");
+    expect(advice.summary).toMatch(/tailoring can add .*Java/i);
   });
 
   it("declared skills, evidence and the knowledge base count as material (tailor, not gap)", () => {

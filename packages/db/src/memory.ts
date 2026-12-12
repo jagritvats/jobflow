@@ -549,7 +549,7 @@ export class InMemoryRepository implements Repository {
       .filter((m) => m.rulePass)
       .sort((a, b) => b.score - a.score);
     return list
-      .map((m) => {
+      .map((m): (Match & { posting: Posting }) | null => {
         const posting = this.postings.get(m.postingId);
         // feed = active + non-invalidated + non-stale + not archived by this tenant + canonical
         // (a match scored before its posting became a duplicate is stale)
