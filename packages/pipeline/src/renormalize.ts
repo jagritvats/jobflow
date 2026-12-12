@@ -1,4 +1,5 @@
 import {
+  INTERVIEW_PARSE_VERSION,
   NORMALIZE_VERSION,
   NORMALIZE_VERSION_KEY,
   cleanStoredJd,
@@ -11,11 +12,13 @@ import {
   parseTitle,
   postingDedupKey,
   titleLevel,
+  type InterviewProcess,
   type ParsedLocation,
   type Posting,
   type SourceKind,
 } from "@jobflow/core";
 import type { PostingNormalizedPatch } from "@jobflow/db";
+import { statedInterviewProcess } from "./ingest.js";
 
 /**
  * Re-derive the normalized fields of STORED postings after a parser fix, the way
@@ -34,6 +37,9 @@ import type { PostingNormalizedPatch } from "@jobflow/db";
  * - Level / years a SOURCE states (`levelHint` / `experienceHint`, not stored) can't be told
  *   apart from parsed ones, so for the sources that send them a stored value is kept unless
  *   the title / JD now states one with confidence.
+ * - The interview process the JD states is re-parsed when the stored one is missing or older
+ *   than INTERVIEW_PARSE_VERSION (a current one only has its role / level / market scope
+ *   refreshed), dated by the posting's lastSeen so a second pass changes nothing.
  */
 
 /** sources whose adapter sets `postedByAgency` from the source's own field. */
@@ -77,6 +83,8 @@ export interface RenormalizeStats {
   skills: number;
   /** postings whose asked years changed */
   experience: number;
+  /** postings whose JD-stated interview process was (re-)parsed into something different */
+  interview?: number;
 }
 
 function sameLocation(a: ParsedLocation, b: ParsedLocation): boolean {
@@ -90,6 +98,33 @@ function sameLocation(a: ParsedLocation, b: ParsedLocation): boolean {
 }
 
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+const isoOf = (d: unknown): string => {
+  const t = d == null ? NaN : new Date(d as string | Date).getTime();
+  return Number.isFinite(t) ? new Date(t).toISOString() : new Date(0).toISOString();
+};
+
+/**
+ * The posting's JD-stated interview process after re-derivation, and whether it differs from
+ * the stored one. Re-parsed only when missing or parsed by an older parser; deterministic
+ * (dated by lastSeen, not now) so re-running is a no-op.
+ */
+function rederiveInterview(
+  p: Posting,
+  next: { jdText: string; title: string; roleArchetype: Posting["roleArchetype"]; levelBand: Posting["levelBand"]; location: ParsedLocation },
+): { value: InterviewProcess | null; changed: boolean } {
+  const stored = p.interviewProcess ?? null;
+  const n = { jdText: next.jdText, companyName: p.companyName, roleArchetype: next.roleArchetype, levelBand: next.levelBand, location: next.location, applyUrl: p.applyUrl };
+  if (stored && (stored.parseVersion ?? 0) >= INTERVIEW_PARSE_VERSION) {
+    // current parse: keep its rounds, refresh only the role / level / market it applies to
+    const country = next.location.countries?.[0] ?? null;
+    const scope = { ...stored.scope, archetype: next.roleArchetype, level: next.levelBand ?? null, country: country && /^[A-Z]{2}$/.test(country) ? country : stored.scope.country };
+    const value = { ...stored, scope };
+    return { value, changed: !sameJson(scope, stored.scope) };
+  }
+  const value = statedInterviewProcess(n, isoOf(p.lastSeen));
+  return { value, changed: !sameJson(value, stored) };
+}
 
 /** the re-derived fields for one stored posting, or null when nothing changes. */
 export function renormalizePosting(p: Posting): RenormalizedFields | null {
@@ -119,7 +154,11 @@ export function renormalizePosting(p: Posting): RenormalizedFields | null {
     experience: { min: experience.min, max: experience.max },
     dedupKey: postingDedupKey({ companyName: p.companyName, title, location }),
   };
+  const interview = rederiveInterview(p, { jdText, title, roleArchetype: t.roleArchetype, levelBand: next.levelBand ?? null, location });
+  // omitted from the patch when unchanged, so the store keeps what it has
+  if (interview.changed) next.interviewProcess = interview.value;
   const unchanged =
+    !interview.changed &&
     sameLocation(location, p.location) &&
     postedByAgency === stored &&
     title === p.title &&
@@ -138,7 +177,7 @@ export function renormalizePosting(p: Posting): RenormalizedFields | null {
 export async function renormalizePostings(store: RenormalizeStore): Promise<RenormalizeStats> {
   const stats: RenormalizeStats = {
     scanned: 0, changed: 0, locations: 0, multiCountry: 0, placed: 0, agencyFlagged: 0, agencyCleared: 0, noRaw: 0,
-    jdCleaned: 0, archetypes: 0, levels: 0, skills: 0, experience: 0,
+    jdCleaned: 0, archetypes: 0, levels: 0, skills: 0, experience: 0, interview: 0,
   };
   for (const p of await store.listActivePostings()) {
     stats.scanned++;
@@ -169,6 +208,7 @@ export async function renormalizePostings(store: RenormalizeStore): Promise<Reno
     if (next.levelBand !== undefined && (next.levelBand ?? null) !== before.level) stats.levels++;
     if (next.jdSkills && !sameJson(next.jdSkills, before.skills)) stats.skills++;
     if (next.experience && (next.experience.min !== before.years.min || next.experience.max !== before.years.max)) stats.experience++;
+    if (next.interviewProcess !== undefined) stats.interview = (stats.interview ?? 0) + 1;
   }
   return stats;
 }
@@ -208,6 +248,6 @@ export function renormalizeSummary(r: RenormalizeStats): string {
   return (
     `${r.scanned} scanned → ${r.changed} changed (${r.locations} locations: ${r.placed} newly placed, ${r.multiCountry} now multi-country; ` +
     `agency +${r.agencyFlagged} −${r.agencyCleared}; ${r.noRaw} stored without location text; ` +
-    `${r.jdCleaned ?? 0} JDs cleaned, ${r.archetypes ?? 0} role types, ${r.levels ?? 0} levels, ${r.skills ?? 0} skill sets, ${r.experience ?? 0} years re-read)`
+    `${r.jdCleaned ?? 0} JDs cleaned, ${r.archetypes ?? 0} role types, ${r.levels ?? 0} levels, ${r.skills ?? 0} skill sets, ${r.experience ?? 0} years re-read, ${r.interview ?? 0} interview processes)`
   );
 }

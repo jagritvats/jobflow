@@ -136,6 +136,9 @@ Errors come back as tool errors with a hint, never as a crash.
 | `draft_document` | JobFlow's own grounded generators with your configured model. `kind`: `resume` (3 bullet variants + ATS keyword coverage), `resume_md`, `resume_latex`, `cover_letter`, `why_here`, `interesting_problem`, `about_blurb`, `answer` (+ `question`); `base_resume` (a slug) tailors from a given base résumé. Drafts rest on your base résumé, Evidence Bank, knowledge base and declared skills. Without a model, résumés come back as labelled `builtin` templates, and prose kinds return an error saying a model is needed. | writes, model API |
 | `list_resumes` | Your base résumés: label, slug, category, whether it's the default, whether it has a file the form-filler can attach, skills count, words and page fit. No résumé text (that's in `jobflow://profile`). | read-only |
 | `list_knowledge` | What grounding exists beyond the résumé and Evidence Bank: your [knowledge-base](knowledge-base.md) documents with title, kind (`notes` or `rules`), on/off, tags and size. **No bodies.** With `id` (a job in your corpus), also which rules and note sections a draft for that job would get. | read-only |
+| `get_interview_outlook` | The hiring process for a job (`job`) or a company (`company`, plus optional `role`, `level`, `country`): the round sequence with its **basis** (`stated`, `user`, `reported`, `agent`, `first_party` or `guess`) and its sources, other accounts, the online assessment, past questions by round (paraphrased), and what is still unknown. A `guess` is labelled as one in `basisLabel`. Never changes a score. See [Interview research](interview-research.md). | read-only |
+| `save_interview_research` | Stores research the agent did with its own browsing (`submission`, optionally `job`). **Every claim needs a source URL**, questions are paraphrased (300 characters at most), write-ups and answers are never copied, and what wasn't found goes under `unknowns` instead of a guess. Returns `kept`, `rejected` (each with a reason) and `unknowns`. Kept items are private to you and labelled "researched (sourced)". It hands research to JobFlow. It sends nothing to an employer. | writes |
+| `add_interview_notes` | An interview experience you give the agent: your own loop, or a write-up you're reading (`reported: true` with its `url`). JobFlow keeps the structure (rounds, lengths, short questions), not the text. Uses your model when one is set. | writes, model API |
 | `sync_sources` | Discovers + polls your discovery plan, expires what's gone, and re-ranks. It is bounded like `jobflow sync`; `full: true` runs the slow sweep. Sends progress notifications (percent done out of 100, with the step, boards `n/N`, jobs fetched/new and time left); cancelling the request cancels the sync cleanly. Reports `status`, `newPostings` and `newMatches` (score 60+). | writes, network |
 
 ### Prompts
@@ -144,6 +147,7 @@ Errors come back as tool errors with a hint, never as a crash.
 |---|---|---|
 | `tailor_application` | `jobId`, `kind` (default `resume_md`), `question`, `base_resume` | For when the agent writes **with its own model**: JobFlow's `HONEST_VOICE` rules word for word, your candidate material (the base résumé, skills, contact, about), your Evidence Bank, the knowledge-base rules and note sections relevant to the role, the role's description, must-haves, the scorer's fit notes and the résumé advice. The task is to rephrase, reorder and trim your material (never extend it; knowledge-base or evidence work may replace a weaker line), then list the gaps and the source of each line. |
 | `triage_jobs` | `count` (default 10), `savedSearch`, `preset` | Your top jobs with their flags, and instructions to explain each fit honestly, recommend which to apply to and why, and stay within what the cards say. |
+| `research_interviews` | `company` or `job`, `role`, `level`, `country` | The research brief JobFlow also gives you to copy on the web and in the CLI: find the hiring process, the OA's platform and format, the round sequence, question patterns and past questions, difficulty and timeline, with a URL for every claim, questions paraphrased, nothing copied, and unknowns listed rather than guessed. It ends by asking the agent to call `save_interview_research` and to tell you how solid the findings are. |
 
 ### Resources
 
@@ -175,6 +179,14 @@ draft would draw on. If you choose `backend`, it calls `prepare_application` wit
 `{"id": "…", "resume": "backend"}`, which records the choice and shows the file that will be
 attached (or why none can be).
 
+**"What's the interview like at Acme Pay for this backend role?"**
+The agent calls `get_interview_outlook` with `{"job": "…"}`. If the answer is a `guess`, it
+says so ("typical for product startups, not Acme Pay's own data"). It then follows the
+`research_interviews` prompt, reads public pages with its own tools, and calls
+`save_interview_research`. The reply lists what was kept and what was rejected (for
+example, a question with no source link). The agent tells you what it found, how many sources
+back it and how recent they are, and what is still unknown.
+
 **"Track it and remind me to follow up in a week."**
 The agent calls `track_application` with `{"id": "…", "nextAction": "follow up", "due":
 "2026-12-01"}`. Next time, `jobflow_status` or `list_applications` shows the follow-up as due.
@@ -199,6 +211,9 @@ and stops at the review screen, and you send it yourself.
   your model provider, if you set one). Your profile and drafts go to whichever model **your
   MCP client** uses, because that is how the agent reads them. Treat `jobflow://profile` as
   personal data. LLM keys and tokens never appear in any output.
+- **Interview research is sourced and private.** `save_interview_research` rejects anything
+  without a source URL and keeps structure only (no copied write-ups or answers). What it keeps
+  is visible only to you, and it never affects a score.
 - **Public sources only.** Search and sync reach Tier 1–2 sources only. Logged-in sites
   (LinkedIn, Naukri, Glassdoor) stay with the optional [local agent](local-agent.md).
 - **One person.** The server runs as the local default tenant, like the CLI, and never returns

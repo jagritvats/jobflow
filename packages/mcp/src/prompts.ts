@@ -4,7 +4,7 @@ import { z } from "zod";
 import { projectProfileForResume, type Resume } from "@jobflow/core";
 import { HONEST_VOICE, candidateBlock, evidenceBlock, jdBlock, knowledgeBlock } from "@jobflow/llm";
 import { isOnboarded, loadProfile } from "@jobflow/pipeline";
-import { draftKnowledge, findSearch, getFeed, listResumes, resolveResumeVariant } from "@jobflow/service";
+import { draftKnowledge, findSearch, getFeed, interviewResearchPromptFor, listResumes, resolveResumeVariant } from "@jobflow/service";
 import { jobLines, summarize } from "./dto.js";
 import { ToolError, findPosting, type TransientResults } from "./refs.js";
 import type { JobflowMcpContext } from "./server.js";
@@ -175,6 +175,50 @@ export function registerPrompts(server: McpServer, ctx: JobflowMcpContext, trans
           "Finish with next steps: draft_document or the tailor_application prompt for the ones worth it, track_application to save them, and prepare_application to check what's missing. JobFlow never submits — I review and send every application myself.",
         ].join("\n");
         return { description: `Triage of ${jobs.length} job(s)`, messages: [{ role: "user", content: { type: "text", text } }] };
+      });
+    },
+  );
+
+  server.registerPrompt(
+    "research_interviews",
+    {
+      title: "Research a company's interviews (sourced)",
+      description:
+        "Research the hiring process for a company (or one job) with YOUR browsing tools: rounds, the online assessment, question patterns and past questions, difficulty, timeline. Every claim needs a source URL, questions are paraphrased, unknowns are listed instead of guessed. Then submit it with save_interview_research.",
+      argsSchema: {
+        company: z.string().optional().describe("the company name (or give job)"),
+        job: z.string().optional().describe("a posting id or unique prefix — researches that job's company and role"),
+        role: z.string().optional().describe('e.g. "Backend engineer"'),
+        level: z.string().optional().describe("seniority, e.g. junior, mid, senior"),
+        country: z.string().optional().describe("ISO-2 office / market, e.g. IN"),
+      },
+    },
+    async (args): Promise<GetPromptResult> => {
+      if (!args.job?.trim() && !args.company?.trim()) throw new ToolError("Give a company name (company) or a job (job).");
+      return ctx.withRepo(async (repo) => {
+        let postingId: string | null = null;
+        let label = args.company?.trim() ?? "";
+        if (args.job?.trim()) {
+          const { posting, transient: isTransient } = await findPosting(repo, ctx.tenantId, transient, args.job);
+          if (isTransient) throw new ToolError("That is a search result, not in the corpus yet.", `Save it first (track_application), or pass company: "${posting.companyName}".`);
+          postingId = posting.id;
+          label = `${posting.title} · ${posting.companyName}`;
+        }
+        const country = args.country?.trim().toUpperCase();
+        const { prompt } = await interviewResearchPromptFor(repo, ctx.tenantId, {
+          ...(postingId ? { postingId } : { company: args.company!.trim() }),
+          ...(args.role?.trim() ? { role: args.role.trim() } : {}),
+          ...(args.level?.trim() ? { level: args.level.trim().toLowerCase() } : {}),
+          ...(country && /^[A-Z]{2}$/.test(country) ? { country } : {}),
+        });
+        const submit = postingId ? `{ "submission": <your JSON>, "job": "${postingId}" }` : `{ "submission": <your JSON> }`;
+        const text = [
+          prompt.trim(),
+          "",
+          `When you're done, call the save_interview_research tool with ${submit}. It keeps what is sourced and tells you what it rejected and why — fix those items if you can source them, and resubmit. Don't fill gaps with guesses: put them in "unknowns".`,
+          "Then tell the user, in a few lines, what you found and how solid it is (how many sources, how recent), and what is still unknown.",
+        ].join("\n");
+        return { description: `Interview research for ${label}`, messages: [{ role: "user", content: { type: "text", text } }] };
       });
     },
   );

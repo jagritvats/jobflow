@@ -169,6 +169,10 @@ and invent experience. JobFlow does the opposite:
 - **Applying**: a dry run shows what would be typed where. Open the form, or pre-fill it in a
   local browser (Greenhouse, Lever, Ashby, Workable and Workday field maps, and a cautious
   generic map for other forms). JobFlow never submits.
+- **Interview research**: each job and company shows the likely rounds, the online
+  assessment and past questions, each labelled by where it comes from (the JD, your own loop,
+  candidates, your AI agent's sourced research, or a clearly labelled guess). Research more
+  with your own agent over MCP or a copy-paste prompt. It never affects a score.
 - **Tracking**: statuses from saved to offer, next steps, follow-up dates, and a guard against
   applying twice.
 - **Optional extras**: an LLM (Anthropic, OpenAI, xAI or an OpenAI-compatible gateway) for
@@ -229,6 +233,7 @@ examples are in the [AI agents guide](docs/guides/ai-agents-mcp.md).
 | [Your résumé & profile](docs/guides/resume-and-profile.md) | Importing a résumé, the Evidence Bank, preferences, contact details |
 | [Several résumés](docs/guides/several-resumes.md) | One base résumé per track, each job scored by the best, honest advice on which to send, which file gets attached |
 | [Knowledge base](docs/guides/knowledge-base.md) | Long-form notes and wording rules that drafts draw on, without inventing anything |
+| [Interview research](docs/guides/interview-research.md) | The rounds, the OA and past questions for a job, with honest sources; researching with your AI agent |
 | [Feed size & filters](docs/guides/feed-size-and-filters.md) | How many cards a page loads, and the feed filters in the web app, the CLI and MCP |
 | [Search & discovery](docs/guides/search-and-discovery.md) | Live search, saved searches, presets, your own sources, freshness |
 | [Applying](docs/guides/apply.md) | Tailoring, the apply checklist, the form-filler's review gate, tracking, the local agent, the extension |

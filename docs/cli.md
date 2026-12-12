@@ -403,6 +403,32 @@ Letters and answers are saved onto the posting's application (unless `--no-attac
 `apply --fill` types them into the form. `--pdf` attaches the compiled PDF to this
 application only — tailoring role B never replaces role A's file.
 
+### `jobflow interview`
+
+What the hiring process looks like for a job or a company: the rounds in order, the online
+assessment, past questions by round, and what's still unknown. Every process names its
+basis: stated in the JD, your own loop, reported by candidates, researched by your agent
+(sourced), the company's own page, or a labelled **guess** (the typical loop for this kind of
+company). It never changes a score or hides a job. Details: [Interview
+research](guides/interview-research.md).
+
+```bash
+pnpm jobflow interview 3                             # the outlook for row 3 of the last listing
+pnpm jobflow interview "Acme Pay" --role backend     # a company (+ --level, --country IN)
+pnpm jobflow interview prompt 3 | pbcopy             # a research prompt for your own AI agent (raw text)
+pnpm jobflow interview import reply.json             # import its JSON reply; - reads stdin; --job 3 ties it to a job
+pnpm jobflow interview note 3 --file my-loop.md      # your own loop (--text "…" instead of a file)
+pnpm jobflow interview note "Acme Pay" --text "…" --url https://… --reported   # someone else's write-up
+pnpm jobflow interview rm question <id>              # delete one of your own items (report | question)
+```
+
+The first argument is a job reference (a row number, an id or an id prefix) or, if it isn't
+one, a company name. `--role`, `--level` and `--country` narrow a company-wide outlook.
+`import` rejects anything without a source URL and prints each rejected item with its
+reason. `note` keeps the structure (rounds, lengths, short paraphrased questions), not the
+text, and uses your model when one is configured. `--json` prints the full outlook,
+including item ids for `rm`.
+
 ### `jobflow apply`
 
 ```bash

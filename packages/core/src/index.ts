@@ -6,5 +6,7 @@ export * from "./salary/index.js";
 export * from "./util/vector.js";
 export * from "./util/embed.js";
 export * from "./util/latex.js";
+export * from "./util/hash.js";
 export * from "./resume/index.js";
 export * from "./knowledge/index.js";
+export * from "./interview/index.js";

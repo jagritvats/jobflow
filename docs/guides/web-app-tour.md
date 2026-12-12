@@ -97,6 +97,8 @@ Each card shows:
 - the **source** (an "employer board" is the company's own ATS);
 - the **years asked**;
 - **pay**, stated or a labelled estimate, with its confidence;
+- the **interview** chip when a process is known, for example `~4 rounds · OA → DSA → LLD → HM ·
+  guess`, ending with where it comes from ([Interview research](interview-research.md));
 - a **stack** note on how close the role's stack is to yours;
 - the skills the posting mentions.
 
@@ -179,6 +181,10 @@ Click a job's title (or press `o`) to open it. Everything about one job is here:
   before applying** (red flags), or "No concerns found".
 - **Apply**: the checklist and the three ways to apply (below).
 - **Your drafts for this job**, with **Open Tailor →**.
+- **Interview**: the likely rounds, the online assessment, past questions by round and what's
+  still unknown, each labelled by its basis (a guess says it's a guess), plus **Research more**
+  with your own AI agent or a pasted experience. It loads after the rest of the page. See
+  [Interview research](interview-research.md).
 - **Job description**: the full text, or a link to the original if the listing has none.
 - **Not for you?**: **Hide from my Jobs**.
 

@@ -16,6 +16,7 @@ import {
   type ResumeLabelSource,
 } from "@/lib/cardText";
 import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
+import { interviewChip } from "@/lib/interviewText";
 import { Badge, Icon, ScoreRing } from "@/components/ui";
 import { skillText } from "@jobflow/core";
 
@@ -138,6 +139,8 @@ export const MatchCard = memo(function MatchCard({
   const tailorHref = card.bestResume?.slug ? `/tailor/${card.id}?base=${encodeURIComponent(card.bestResume.slug)}` : `/tailor/${card.id}`;
   const titleId = `match-${card.id}-title`;
   const presets = card.presets ?? [];
+  // "~4 rounds · OA → DSA → LLD → HM · guess" — always says its basis; null hides it
+  const interview = interviewChip(card.interview);
 
   return (
     <article
@@ -260,6 +263,11 @@ export const MatchCard = memo(function MatchCard({
                 </span>
               </Badge>
             )
+          )}
+          {interview && (
+            <Badge estimate={interview.estimate} className="match__interview" title={interview.title}>
+              {interview.text}
+            </Badge>
           )}
         </div>
 

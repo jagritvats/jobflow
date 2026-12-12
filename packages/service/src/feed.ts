@@ -13,7 +13,8 @@ import {
   type PollStats,
   type RecheckStats,
 } from "@jobflow/pipeline";
-import type { CompanyType, Match, PayView, Posting, Resume, ResumeAdvice, ResumeCategory, SearchQueryInput, ViewHiddenReason } from "@jobflow/core";
+import type { CompanyType, InterviewChip, Match, PayView, Posting, Resume, ResumeAdvice, ResumeCategory, SearchQueryInput, ViewHiddenReason } from "@jobflow/core";
+import { interviewChip, postingInterviewScope, priorProcess } from "@jobflow/core";
 import { DEFAULT_FEED_SIZE, activeFx, alsoPostedText, applyView, classifyCompanyType, companyDisplayName, describeLocation, describePay, diversifyByCompany, diversifyKey, foldSiblings, payCurrencyOf, payDisplayOptions, postingAgeDays, resolveDisplayCurrency, scoreSourceTrust, siblingPlace, workableFor, type FormatPayOptions, type ProfilePrefs } from "@jobflow/core";
 import { ensureTenant } from "./tenant.js";
 import { corpusEmbedder } from "./embedder.js";
@@ -111,6 +112,13 @@ export interface FeedCard {
     scores: Record<string, number>;
     advice: ResumeAdvice | null;
   } | null;
+  /**
+   * Interview chip ("~6 rounds · OA → DSA → MC → HLD → HM → HR · guess"): the JD-stated process
+   * when the posting has one, else the segment prior (basis "guess"). Computed from the posting
+   * alone — no per-card queries; reported / researched loops show on the Job page's outlook.
+   * Never a score input or a filter (invariant #4).
+   */
+  interview?: InterviewChip | null;
 }
 
 export interface FeedResumeOption {
@@ -540,7 +548,17 @@ function buildCard(
     siblings: [],
     alsoPosted: "",
     bestResume,
+    interview: interviewChipFor(p, ctx.companyTagsById.get(p.companyId) ?? null, coType.type),
   };
+}
+
+/** the card's interview chip: the JD's stated process, else the (pure, cheap) segment prior */
+function interviewChipFor(p: Posting, companyTags: readonly string[] | null, companyType: CompanyType | null): InterviewChip | null {
+  try {
+    return interviewChip(p.interviewProcess ?? priorProcess(postingInterviewScope(p, { companyTags, companyType })));
+  } catch {
+    return null; // display sugar: a bad stored row never breaks the feed
+  }
 }
 
 function resumeOptions(resumes: Resume[]): FeedResumeOption[] {

@@ -2,7 +2,19 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z, ZodError } from "zod";
 import type { SourceAdapter } from "@jobflow/adapters";
-import { ApplicationStatus, COVER_LETTER_ANSWER_KEY, ResumeAdviceAction, diversifyByCompany, diversifyKey, scorePosting, type Posting, type SyncProgress } from "@jobflow/core";
+import {
+  ApplicationStatus,
+  COVER_LETTER_ANSWER_KEY,
+  INTERVIEW_RESEARCH_JSON_SHAPE,
+  LevelBand,
+  ResumeAdviceAction,
+  RoleArchetype,
+  diversifyByCompany,
+  diversifyKey,
+  scorePosting,
+  type Posting,
+  type SyncProgress,
+} from "@jobflow/core";
 import type { FileStore, Repository } from "@jobflow/db";
 import { ProviderError, isOfflineProvider, redactSecrets } from "@jobflow/llm";
 import { isOnboarded, loadProfile, pollAll, type PollListener, type PollStats } from "@jobflow/pipeline";
@@ -10,6 +22,7 @@ import {
   ApplyError,
   JobNotFoundError,
   KIND_QUESTION,
+  addInterviewNotes,
   buildApplyPlan,
   syncPollOptions,
   runSync,
@@ -17,8 +30,11 @@ import {
   syncStatusLine,
   findSearch,
   generateTailored,
+  getCompanyInterviewOutlook,
   getFeed,
+  getInterviewOutlook,
   getJob,
+  importInterviewResearch,
   listKnowledgeDocs,
   listResumes,
   listSearches,
@@ -37,7 +53,22 @@ import {
   type DraftKind,
   type FeedCard,
 } from "@jobflow/service";
-import { HiddenOut, JobSummaryOut, hiddenText, jobLines, payText, plain, summarize, type JobSummary } from "./dto.js";
+import {
+  HiddenOut,
+  InterviewImportOut,
+  InterviewOutlookOut,
+  JobSummaryOut,
+  hiddenText,
+  importOut,
+  importText,
+  jobLines,
+  outlookOut,
+  outlookText,
+  payText,
+  plain,
+  summarize,
+  type JobSummary,
+} from "./dto.js";
 import { buildQuery, describeQuery, isEmptyQuery } from "./query.js";
 import { ToolError, TransientResults, findPosting, keepResolved } from "./refs.js";
 import { StoreBusyError } from "./store.js";
@@ -153,6 +184,28 @@ function parseDue(due: string): Date {
   const d = new Date(due);
   if (!/^\d{4}-\d{2}-\d{2}/.test(due.trim()) || Number.isNaN(d.getTime())) throw new ToolError(`due must be a date like 2026-12-01 (got "${due}")`);
   return d;
+}
+
+/** role / level / country for a company-wide interview outlook: "backend" → an archetype; bad values are tool errors */
+function interviewScopeArgs(a: { role?: string; level?: string; country?: string }): { archetype?: RoleArchetype; level?: LevelBand; country?: string } {
+  const out: { archetype?: RoleArchetype; level?: LevelBand; country?: string } = {};
+  if (a.role?.trim()) {
+    const alias: Record<string, string> = { devops: "infra_devops", infra: "infra_devops", data: "data_ml", ml: "data_ml", analytics: "data_analytics", "full-stack": "fullstack", full_stack: "fullstack" };
+    const k = a.role.trim().toLowerCase().replace(/\s+/g, "_");
+    const r = RoleArchetype.safeParse(alias[k] ?? k);
+    if (r.success) out.archetype = r.data; // free text that isn't a role type just widens the scope
+  }
+  if (a.level?.trim()) {
+    const l = LevelBand.safeParse(a.level.trim().toLowerCase());
+    if (!l.success) throw new ToolError(`unknown level "${a.level}"`, `Use one of: ${LevelBand.options.join(", ")}`);
+    out.level = l.data;
+  }
+  if (a.country?.trim()) {
+    const c = a.country.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(c)) throw new ToolError(`country must be a 2-letter code like IN or US (got "${a.country}")`);
+    out.country = c;
+  }
+  return out;
 }
 
 // ── shared output pieces ──
@@ -394,6 +447,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
         "JobFlow never submits applications and no tool fills a form: prepare_application returns a dry-run plan, and the user runs `jobflow apply <id> --fill` and reviews and sends the form themselves.",
         "Anything you write for the user must rest on their own material (use draft_document, or the tailor_application prompt if you write it yourself) — rephrase, reorder, trim; never invent.",
         "list_resumes shows the user's base résumés (each job is scored against all of them; a close_call means two are about equal); list_knowledge shows what knowledge-base notes and wording rules a draft can draw on.",
+        "Interview research: get_interview_outlook shows a job's or company's hiring process with its basis (a guess is always labelled one); to research more, follow the research_interviews prompt and send the result to save_interview_research — a source URL for every claim, questions paraphrased, unknowns listed rather than guessed.",
       ].join("\n"),
     },
   );
@@ -898,6 +952,122 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             if (forJob.skippedRules.length) lines.push(`  left out (rules over the size budget): ${forJob.skippedRules.join(", ")}`);
           }
           return ok(lines.join("\n"), { docs, forJob });
+        }),
+      ),
+  );
+
+  // ── interview research (prep information — never a score or a filter, invariant #4) ──
+  const interviewScope = {
+    job: z.string().optional().describe("a posting id or unique prefix — the outlook for this job's scope"),
+    company: z.string().optional().describe("or a company name (company-wide, optionally narrowed by role / level / country)"),
+    role: z.string().optional().describe('the role, e.g. "backend", "frontend", "data", "fullstack" (or free text)'),
+    level: z.string().optional().describe(`seniority: ${LevelBand.options.join(", ")}`),
+    country: z.string().optional().describe("ISO-2 office / market, e.g. IN, US"),
+  };
+  server.registerTool(
+    "get_interview_outlook",
+    {
+      title: "Interview outlook for a job or company",
+      description:
+        "What the hiring process looks like for a job (`job`) or a company (`company`, optionally `role` / `level` / `country`): the best-supported round sequence with its basis and sources, other accounts, the online assessment, past questions by round (paraphrased), and what is still unknown. " +
+        "Every process names its basis — stated (the JD), user (the user's own loop), reported (candidates), agent (researched, sourced), first_party (the company's page) or guess (the typical loop for this kind of company: NOT company data — always say it's a guess). Prep information only: it never changes a score.",
+      inputSchema: interviewScope,
+      outputSchema: InterviewOutlookOut,
+      annotations: { title: "Get interview outlook", ...READ_ONLY },
+    },
+    (args) =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          let o: ReturnType<typeof outlookOut>;
+          let title: string;
+          if (args.job?.trim()) {
+            const { posting, transient: isTransient } = await findPosting(repo, tenantId, transient, args.job);
+            if (isTransient) throw new ToolError("That is a search result, not in the corpus yet.", `Save it first (track_application {"id":"${posting.id}"}), then ask again — or pass company: "${posting.companyName}".`);
+            o = outlookOut(await getInterviewOutlook(repo, tenantId, posting.id));
+            title = `${posting.title} · ${posting.companyName}`;
+          } else if (args.company?.trim()) {
+            const s = interviewScopeArgs(args);
+            o = outlookOut(
+              await getCompanyInterviewOutlook(repo, tenantId, {
+                company: args.company.trim(),
+                ...(s.archetype ? { archetype: s.archetype } : {}),
+                ...(s.level ? { level: s.level } : {}),
+                ...(s.country ? { country: s.country } : {}),
+              }),
+            );
+            title = o.scope.companyName ?? args.company.trim();
+          } else throw new ToolError("Give a job (posting id) or a company name.");
+          return ok(outlookText(o, title), o);
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "save_interview_research",
+    {
+      title: "Store interview research (sourced)",
+      description:
+        "Store what you researched about a company's interview process for the user (the research_interviews prompt says how). Rules, enforced when it is stored: " +
+        "EVERY claim needs a source URL (a round, report or question without one is rejected); paraphrase each question in your own words, at most 300 characters; never copy write-ups, reviews or anyone's answers — structure only (round types, durations, OA platform, topics, short paraphrased questions, dates); " +
+        "list what you looked for and couldn't find under `unknowns` instead of guessing. Returns what was kept and what was rejected, with the reason — fix the rejected items if you can source them and send them again. " +
+        "Kept items are private to the user, labelled \"researched (sourced)\", and never affect a score. Pass `job` to tie it to a posting's scope. " +
+        `JSON shape of \`submission\`: ${INTERVIEW_RESEARCH_JSON_SHAPE}`,
+      inputSchema: {
+        submission: z.record(z.unknown()).describe("the research object: { company, role?, level?, country?, summary?, process?: { rounds, timelineWeeks?, sources }, reports?, questions?, unknowns? }"),
+        job: z.string().optional().describe("a posting id or unique prefix this research is for"),
+      },
+      outputSchema: InterviewImportOut,
+      annotations: { title: "Store interview research", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    (args) =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          const posting = args.job?.trim() ? (await keepResolved(repo, tenantId, transient, args.job)).posting : null;
+          const r = importOut(await importInterviewResearch(repo, tenantId, args.submission, { basis: "agent", ...(posting ? { postingId: posting.id } : {}) }));
+          return ok(importText(r, 'labelled "researched (sourced)"'), r);
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "add_interview_notes",
+    {
+      title: "Add an interview experience",
+      description:
+        "Add an interview experience the user gives you: their own loop (default) or a write-up they're reading (`reported: true`, with its `url`). JobFlow extracts only the structure — rounds, durations, short paraphrased questions — and keeps it private to the user; the text itself isn't stored. " +
+        "Use it for what the user tells you or pastes, not for pages you found yourself (send those through save_interview_research, sourced). Give `job` or `company`.",
+      inputSchema: {
+        job: z.string().optional().describe("a posting id or unique prefix"),
+        company: z.string().optional().describe("or a company name"),
+        role: z.string().optional(),
+        text: z.string().min(20).max(30_000).describe("the experience as the user gave it"),
+        url: z.string().url().optional().describe("where the write-up is (becomes its source)"),
+        reported: z.boolean().default(false).describe("true = someone else's write-up; false = the user's own loop"),
+      },
+      outputSchema: InterviewImportOut,
+      annotations: { title: "Add interview notes", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    (args) =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          if (!args.job?.trim() && !args.company?.trim()) throw new ToolError("Say which job (`job`) or company (`company`) this interview was for.");
+          const posting = args.job?.trim() ? (await keepResolved(repo, tenantId, transient, args.job)).posting : null;
+          const llm = tenantProvider(await repo.getConfig(tenantId));
+          const r = importOut(
+            await addInterviewNotes(
+              repo,
+              tenantId,
+              {
+                ...(posting ? { postingId: posting.id } : { company: args.company!.trim() }),
+                ...(args.role?.trim() ? { role: args.role.trim() } : {}),
+                text: args.text,
+                ...(args.url ? { url: args.url } : {}),
+                basis: args.reported ? "reported" : "user",
+              },
+              isOfflineProvider(llm) ? undefined : llm,
+            ),
+          );
+          return ok(importText(r, args.reported ? 'labelled "reported"' : 'labelled "your loop"'), r);
         }),
       ),
   );

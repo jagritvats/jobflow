@@ -18,6 +18,8 @@ import {
   SalaryPeriod,
   SourceKind,
 } from "./enums.js";
+// interview/schema.ts imports only ./enums.js, so this is cycle-free
+import { InterviewProcess } from "../interview/schema.js";
 
 const uuid = z.string().uuid();
 const ts = z.union([z.string().datetime({ offset: true }), z.date()]);
@@ -271,6 +273,13 @@ export const Posting = z.object({
   applyUrl: z.string().nullable().default(null),
   /** a source flagged the poster as a consultancy / staffing intermediary (§11 trust). */
   postedByAgency: z.boolean().optional(),
+  /**
+   * The hiring process the JD itself states (`parseInterviewProcess` on the RAW JD at ingest /
+   * renormalize; basis "stated"), null when it states none. Prep information only — never a
+   * score input or a filter (invariant #4). Optional so posting literals written before it
+   * existed stay valid; absent reads as null.
+   */
+  interviewProcess: InterviewProcess.nullable().optional(),
   // embeddings live in pgvector; in JS we carry the array (or null until embedded)
   jdEmbedding: z.array(z.number()).nullable().default(null),
   /**

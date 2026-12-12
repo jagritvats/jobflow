@@ -20,6 +20,7 @@ import { buildSalaryLookupLinks } from "@/lib/salaryLookup";
 import { LOCAL_AGENT_GUIDE } from "@/lib/docs";
 import { Badge, Banner, Button, Icon, ScoreRing, btn } from "./ui";
 import { KnowledgePreview } from "./KnowledgePreview";
+import { InterviewPanel } from "./InterviewPanel";
 
 /** a base résumé the person can say they're applying with */
 export type ApplyResumeOption = ResumeLabelSource & { isDefault?: boolean };
@@ -620,6 +621,9 @@ export function JobView({
         )}
         <KnowledgePreview postingId={c.id} />
       </section>
+
+      {/* ── interview: loads on its own so this page never waits on it ── */}
+      <InterviewPanel postingId={c.id} companyName={c.company} />
 
       {/* ── description ── */}
       <section className="card-block ux-desc">

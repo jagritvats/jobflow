@@ -7,6 +7,19 @@ All notable changes to JobFlow are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Interview research**: every job and company page has an Interview panel: the round
+  timeline (type, length, difficulty, topics), the online assessment, past questions by round
+  (paraphrased, with how often each was seen and a source link), and what's still unknown.
+  Every process names its basis: stated in the JD, your own loop, reported by candidates,
+  researched by your agent (sourced), the company's own page, or a labelled guess (the typical
+  loop for this kind of company). Feed cards show a chip like `~4 rounds · OA → DSA → LLD → HM ·
+  guess`. Research more with your own AI agent: over MCP (`research_interviews` prompt →
+  `save_interview_research`), or copy the prompt and paste its JSON back. Or paste an
+  interview experience. Anything without a source URL is rejected, with the reason. Your
+  research stays private to you; JD-stated processes are shared. `jobflow interview <job |
+  company>`, `interview prompt | import | note | rm`; MCP `get_interview_outlook`,
+  `save_interview_research`, `add_interview_notes`. It never affects a score or a filter.
+  Guide: [Interview research](docs/guides/interview-research.md).
 - **Knowledge base**: keep long-form notes about yourself (the full story behind each job,
   projects, research, an answer bank, positioning) and your wording rules. `jobflow kb import`
   takes Markdown files or folders (front matter: `title`, `tags`, `kind: rules`,

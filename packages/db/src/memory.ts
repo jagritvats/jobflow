@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mergeQuestion, normCompany, questionKey } from "@jobflow/core";
 import type {
+  InterviewQuestion,
+  InterviewReport,
   AgentHeartbeat,
   ApiToken,
   DiscoverySource,
@@ -32,6 +35,8 @@ import type {
 import type {
   CompanyEnrichmentPatch,
   EnqueueJob,
+  InterviewQuestionFilter,
+  InterviewReportFilter,
   NewPosting,
   PostingNormalizedPatch,
   PurgeOptions,
@@ -77,6 +82,8 @@ export class InMemoryRepository implements Repository {
   private savedSearches = new Map<string, SavedSearch>();
   private discoverySources = new Map<string, DiscoverySource>();
   private follows = new Map<string, Set<string>>(); // tenantId → companyIds
+  private interviewReports: InterviewReport[] = [];
+  private interviewQuestions: InterviewQuestion[] = [];
 
   async upsertCompany(c: UpsertCompany): Promise<Company> {
     const existingId = this.companyByNorm.get(c.nameNorm);
@@ -305,6 +312,7 @@ export class InMemoryRepository implements Repository {
     if (patch.requirements !== undefined) p.requirements = patch.requirements.map((r) => ({ ...r }));
     if (patch.experience !== undefined) p.experience = { ...patch.experience };
     if (patch.dedupKey !== undefined) p.dedupKey = patch.dedupKey;
+    if (patch.interviewProcess !== undefined) p.interviewProcess = patch.interviewProcess ? structuredClone(patch.interviewProcess) : null;
   }
   async updatePostingSalary(id: string, band: SalaryBand, salaryRaw?: string | null): Promise<void> {
     const p = this.postings.get(id);
@@ -950,7 +958,84 @@ export class InMemoryRepository implements Repository {
   async listSyncRuns(limit = 20): Promise<SyncRunRecord[]> {
     return this.syncRuns.slice(0, limit).map((r) => structuredClone(r));
   }
+
+  // ── interview research (shared rows: tenantId null) ──
+  async listInterviewReports(tenantId: string, filter: InterviewReportFilter = {}): Promise<InterviewReport[]> {
+    return this.interviewReports
+      .filter((r) => visibleTo(r.tenantId, tenantId) && companyMatches(r.scope, filter))
+      .sort((a, b) => stamp(b.updatedAt) - stamp(a.updatedAt))
+      .slice(0, filter.limit ?? 200)
+      .map((r) => structuredClone(r));
+  }
+  /** like the SQL store's FK: a company id that isn't in the registry is stored as null */
+  private knownCompany<T extends { scope: InterviewReport["scope"] }>(row: T): T {
+    const id = row.scope.companyId;
+    return id && !this.companies.has(id) ? { ...row, scope: { ...row.scope, companyId: null } } : row;
+  }
+  async saveInterviewReport(input: InterviewReport): Promise<InterviewReport> {
+    const r = this.knownCompany(input);
+    const owner = r.tenantId ?? null;
+    const at = this.interviewReports.findIndex((x) => (x.tenantId ?? null) === owner && x.sourceKey === r.sourceKey);
+    const now = new Date().toISOString();
+    if (at >= 0) {
+      const prev = this.interviewReports[at]!;
+      const next: InterviewReport = { ...structuredClone(r), id: prev.id, tenantId: owner, createdAt: prev.createdAt, updatedAt: now };
+      this.interviewReports[at] = next;
+      return structuredClone(next);
+    }
+    // an id another owner already uses is never taken over: the row gets a fresh one
+    const idTaken = this.interviewReports.some((x) => x.id === r.id);
+    const row: InterviewReport = { ...structuredClone(r), id: idTaken ? randomUUID() : r.id, tenantId: owner, createdAt: r.createdAt ?? now, updatedAt: now };
+    this.interviewReports.push(row);
+    return structuredClone(row);
+  }
+  async deleteInterviewReport(tenantId: string, id: string): Promise<void> {
+    this.interviewReports = this.interviewReports.filter((r) => !(r.id === id && r.tenantId === tenantId));
+  }
+  async listInterviewQuestions(tenantId: string, filter: InterviewQuestionFilter = {}): Promise<InterviewQuestion[]> {
+    return this.interviewQuestions
+      .filter((q) => visibleTo(q.tenantId, tenantId) && companyMatches(q.scope, filter) && (!filter.roundType || q.roundType === filter.roundType))
+      .sort((a, b) => b.seenCount - a.seenCount || stamp(b.updatedAt) - stamp(a.updatedAt))
+      .slice(0, filter.limit ?? 200)
+      .map((q) => structuredClone(q));
+  }
+  async saveInterviewQuestion(input: InterviewQuestion): Promise<InterviewQuestion> {
+    const q = this.knownCompany(input);
+    const owner = q.tenantId ?? null;
+    const key = questionKey(q.scope, q.text);
+    const at = this.interviewQuestions.findIndex((x) => (x.tenantId ?? null) === owner && questionKey(x.scope, x.text) === key);
+    const now = new Date().toISOString();
+    if (at >= 0) {
+      const merged = mergeQuestion(this.interviewQuestions[at]!, structuredClone(q), now);
+      this.interviewQuestions[at] = merged;
+      return structuredClone(merged);
+    }
+    const idTaken = this.interviewQuestions.some((x) => x.id === q.id);
+    const row: InterviewQuestion = { ...structuredClone(q), id: idTaken ? randomUUID() : q.id, tenantId: owner, createdAt: q.createdAt ?? now, updatedAt: now };
+    this.interviewQuestions.push(row);
+    return structuredClone(row);
+  }
+  async deleteInterviewQuestion(tenantId: string, id: string): Promise<void> {
+    this.interviewQuestions = this.interviewQuestions.filter((q) => !(q.id === id && q.tenantId === tenantId));
+  }
 }
+
+/** shared rows (no tenant) are visible to everyone; tenant rows only to their tenant */
+function visibleTo(rowTenant: string | null | undefined, tenantId: string): boolean {
+  return rowTenant == null || rowTenant === tenantId;
+}
+
+/** a company filter: by id OR normalized name (either matching counts); none given = everything */
+function companyMatches(scope: { companyId: string | null; companyName: string | null }, f: InterviewReportFilter): boolean {
+  if (!f.companyId && !f.companyNameNorm) return true;
+  if (f.companyId && scope.companyId === f.companyId) return true;
+  return !!f.companyNameNorm && !!scope.companyName && normCompany(scope.companyName) === f.companyNameNorm;
+}
+
+const stamp = (d: string | undefined): number => {
+  const t = d ? new Date(d).getTime() : NaN;
+  return Number.isFinite(t) ? t : 0;
+};
 
 function stripHash(u: User & { passwordHash: string | null }): User {
   const { passwordHash: _h, ...rest } = u;

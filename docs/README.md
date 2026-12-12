@@ -14,6 +14,7 @@ your first sync and search, and the web app.
 | [Your résumé & profile](guides/resume-and-profile.md) | Importing a résumé (and what extraction does and doesn't do), the Evidence Bank, preferences, contact details |
 | [Several résumés](guides/several-resumes.md) | Base résumés per track (backend, ai, platform…): scoring by the best one, the advice (use as is / tailor / gap / close call), `add` / `import-workspace` / default, tailoring from a base, which file gets attached |
 | [Knowledge base](guides/knowledge-base.md) | Long-form notes and wording rules: the import format and front matter, rules vs notes, on/off, preview, how drafts use it and the grounding rule |
+| [Interview research](guides/interview-research.md) | The Interview panel on jobs and companies: rounds, the OA, past questions, honest basis labels (stated, your loop, reported, researched, company page, guess); researching with your AI agent (MCP, or copy the prompt and paste the JSON), pasting an experience; the research rules; privacy |
 | [Feed size & filters](guides/feed-size-and-filters.md) | How many cards a feed page loads (every posting is still scored), the web filters (résumé, advice, pay, currency, company type…), the CLI and MCP equivalents |
 | [Search & discovery](guides/search-and-discovery.md) | Live search and its flags, saved searches, discovery presets and preset tags, your own sources, JSON feed mapping, freshness |
 | [Applying](guides/apply.md) | Tailoring, the Apply checklist, the form-filler's review gate, tracking, the local agent, the browser extension |

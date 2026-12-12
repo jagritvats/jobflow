@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import type { Company, Posting, RawPosting } from "@jobflow/core";
+import type { Company, InterviewProcess, Posting, RawPosting } from "@jobflow/core";
 import {
   embedOrigin,
   isWorkableIn,
+  locationCountryCodes,
   normalizePosting,
+  parseInterviewProcess,
   parseLocation,
   repostSafeDates,
   scopedJobId,
@@ -452,8 +454,33 @@ export async function toNewPosting(
     applyUrl: n.applyUrl,
     postedAt: n.postedAt,
     postedByAgency: n.postedByAgency,
+    interviewProcess: statedInterviewProcess(n),
     jdEmbedding: embedding,
     embedKey,
     dedupKey: n.dedupKey,
   };
+}
+
+/**
+ * The hiring process the JD states, parsed from the RAW JD (`jdForPrompt` drops "application
+ * process" sections — the very ones this reads), scoped to the posting's role / level / market.
+ * The company id stays null in the stored copy: readers fill the scope from the posting, and a
+ * transient posting (ad-hoc search, extension score) has no registry id. A parser error never
+ * breaks ingest — the posting just has no stated process.
+ */
+export function statedInterviewProcess(
+  n: Pick<NormalizedPosting, "jdText" | "companyName" | "roleArchetype" | "levelBand" | "location" | "applyUrl">,
+  fetchedAt: string = new Date().toISOString(),
+): InterviewProcess | null {
+  try {
+    const p = parseInterviewProcess(n.jdText, { companyName: n.companyName, fetchedAt, url: /^https?:\/\//i.test(n.applyUrl ?? "") ? n.applyUrl : null });
+    if (!p) return null;
+    const country = locationCountryCodes(n.location)[0] ?? null;
+    return {
+      ...p,
+      scope: { ...p.scope, archetype: n.roleArchetype, level: n.levelBand, country: country && /^[A-Z]{2}$/.test(country) ? country : null },
+    };
+  } catch {
+    return null;
+  }
 }

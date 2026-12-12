@@ -1,5 +1,9 @@
-import { ProfilePrefs as ProfilePrefsSchema, SearchQuery as SearchQuerySchema } from "@jobflow/core";
+import { ProfilePrefs as ProfilePrefsSchema, SearchQuery as SearchQuerySchema, mergeQuestion, normCompany, questionKey } from "@jobflow/core";
 import type {
+  InterviewProcess,
+  InterviewQuestion,
+  InterviewReport,
+  InterviewScope,
   AgentHeartbeat,
   ApiToken,
   Application,
@@ -38,6 +42,8 @@ import { decryptSecret, encryptSecret } from "./auth/crypto.js";
 import type {
   CompanyEnrichmentPatch,
   EnqueueJob,
+  InterviewQuestionFilter,
+  InterviewReportFilter,
   NewPosting,
   PurgeOptions,
   Repository,
@@ -191,8 +197,8 @@ export class PgRepository implements Repository {
          salary_min, salary_max, currency, salary_source, salary_confidence,
          experience_min, experience_max,
          apply_url, jd_embedding, dedup_key, posted_at, posted_by_agency, embed_key, salary_raw,
-         loc_countries, location_raw, salary_period, salary_basis, salary_equity)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+         loc_countries, location_raw, salary_period, salary_basis, salary_equity, interview_process)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
        on conflict (ats_type, ats_job_id) do update set
          -- identity (id, company_id, source, tier, first_seen) stays with the first write;
          -- everything derived from the fetched posting is refreshed, the dedup key included:
@@ -213,6 +219,8 @@ export class PgRepository implements Repository {
          experience_min = excluded.experience_min, experience_max = excluded.experience_max,
          apply_url = excluded.apply_url, jd_embedding = excluded.jd_embedding, embed_key = excluded.embed_key,
          posted_by_agency = excluded.posted_by_agency,
+         -- the JD-stated interview process follows the JD it was parsed from
+         interview_process = excluded.interview_process,
          -- keep the ORIGINAL publish date: boards re-stamp reposts with a new one (§3).
          -- least() ignores nulls, so a source that stops sending a date keeps ours.
          posted_at = least(posting.posted_at, excluded.posted_at),
@@ -237,6 +245,7 @@ export class PgRepository implements Repository {
         p.postedAt ?? null, p.postedByAgency ?? false, p.embedKey ?? null, p.salaryRaw ?? null,
         p.location.countries ?? null, p.locationRaw ?? null,
         p.salary.period ?? null, p.salary.basis ?? null, p.salary.equity ?? null,
+        p.interviewProcess ? JSON.stringify(p.interviewProcess) : null,
       ],
     );
     return rowToPosting(rows[0]!);
@@ -314,6 +323,7 @@ export class PgRepository implements Repository {
       opt("experience_max", patch.experience.max);
     }
     if (patch.dedupKey !== undefined) opt("dedup_key", patch.dedupKey);
+    if (patch.interviewProcess !== undefined) opt("interview_process", patch.interviewProcess ? JSON.stringify(patch.interviewProcess) : null);
     await this.q(`update posting set ${sets.join(", ")} where id = $1`, params);
   }
   async saveSalaryEstimates(updates: Array<{ id: string; estimate: SalaryEstimate | null }>): Promise<number> {
@@ -1201,6 +1211,116 @@ export class PgRepository implements Repository {
       summary: (typeof r.summary === "string" ? JSON.parse(r.summary) : r.summary) as SyncRunRecord["summary"],
     }));
   }
+
+  // ── interview research (shared rows: tenant_id null; RLS mirrors the visibility rule) ──
+  async listInterviewReports(tenantId: string, filter: InterviewReportFilter = {}): Promise<InterviewReport[]> {
+    const { rows } = await this.q(
+      `select * from interview_report
+        where (tenant_id is null or tenant_id = $1)
+          and (($2::uuid is null and $3::text is null) or company_id = $2::uuid or company_name_norm = $3::text)
+        order by updated_at desc, id limit $4`,
+      [tenantId, filter.companyId ?? null, filter.companyNameNorm ?? null, filter.limit ?? 200],
+    );
+    return rows.map(rowToInterviewReport);
+  }
+  async saveInterviewReport(r: InterviewReport): Promise<InterviewReport> {
+    const owner = r.tenantId ?? null;
+    const s = r.scope;
+    // the scope columns, with a company id that isn't in the registry stored as null (FK)
+    const cols = [
+      s.companyName, s.companyName ? normCompany(s.companyName) : null, s.archetype, s.level, s.country, s.segment,
+      r.basis, r.happenedAt, r.outcome, JSON.stringify(r.process), JSON.stringify(r.sources),
+    ];
+    const { rows: found } = await this.q<{ id: string }>(
+      "select id from interview_report where coalesce(tenant_id::text, '') = coalesce($1::text, '') and source_key = $2",
+      [owner, r.sourceKey],
+    );
+    if (found[0]) {
+      const { rows } = await this.q(
+        `update interview_report set
+           company_id = (select c.id from company c where c.id = $2::uuid),
+           company_name = $3, company_name_norm = $4, archetype = $5, level = $6, country = $7, segment = $8,
+           basis = $9, happened_at = $10, outcome = $11, process = $12::jsonb, sources = $13::jsonb, updated_at = now()
+         where id = $1 returning *`,
+        [found[0].id, s.companyId, ...cols],
+      );
+      return rowToInterviewReport(rows[0]!);
+    }
+    const insert = (withId: boolean) =>
+      this.q(
+        `insert into interview_report (${withId ? "id, " : ""}tenant_id, company_id, company_name, company_name_norm, archetype, level,
+           country, segment, basis, happened_at, outcome, process, sources, source_key)
+         values (${withId ? "$15::uuid, " : ""}$1, (select c.id from company c where c.id = $2::uuid), $3, $4, $5, $6, $7, $8, $9, $10, $11,
+           $12::jsonb, $13::jsonb, $14)
+         ${withId ? "on conflict (id) do nothing" : ""}
+         returning *`,
+        [owner, s.companyId, ...cols, r.sourceKey, ...(withId ? [r.id] : [])],
+      );
+    // an id another row already holds is never taken over: the row gets a fresh one
+    let { rows } = await insert(true);
+    if (!rows[0]) ({ rows } = await insert(false));
+    return rowToInterviewReport(rows[0]!);
+  }
+  async deleteInterviewReport(tenantId: string, id: string): Promise<void> {
+    await this.q("delete from interview_report where tenant_id = $1 and id = $2", [tenantId, id]);
+  }
+  async listInterviewQuestions(tenantId: string, filter: InterviewQuestionFilter = {}): Promise<InterviewQuestion[]> {
+    const { rows } = await this.q(
+      `select * from interview_question
+        where (tenant_id is null or tenant_id = $1)
+          and (($2::uuid is null and $3::text is null) or company_id = $2::uuid or company_name_norm = $3::text)
+          and ($4::text is null or round_type = $4::text)
+        order by seen_count desc, updated_at desc, id limit $5`,
+      [tenantId, filter.companyId ?? null, filter.companyNameNorm ?? null, filter.roundType ?? null, filter.limit ?? 200],
+    );
+    return rows.map(rowToInterviewQuestion);
+  }
+  async saveInterviewQuestion(q: InterviewQuestion): Promise<InterviewQuestion> {
+    const owner = q.tenantId ?? null;
+    const key = questionKey(q.scope, q.text);
+    const { rows: found } = await this.q(
+      "select * from interview_question where coalesce(tenant_id::text, '') = coalesce($1::text, '') and question_key = $2",
+      [owner, key],
+    );
+    // the same merge rule as the in-memory store (core `mergeQuestion`), computed here and written back
+    const row: InterviewQuestion = found[0] ? mergeQuestion(rowToInterviewQuestion(found[0]), q) : { ...q, tenantId: owner };
+    const s = row.scope;
+    const vals = [
+      owner, s.companyId, s.companyName, s.companyName ? normCompany(s.companyName) : null, s.archetype, s.level, s.country, s.segment,
+      row.roundType, row.text, row.topics, row.format, row.level, row.difficulty, row.seenCount, row.lastSeen, row.basis,
+      JSON.stringify(row.sources), row.approach, key,
+    ];
+    if (found[0]) {
+      const { rows } = await this.q(
+        `update interview_question set
+           company_id = (select c.id from company c where c.id = $2::uuid), company_name = $3, company_name_norm = $4,
+           archetype = $5, level = $6, country = $7, segment = $8, round_type = $9, text = $10, topics = $11,
+           format = $12, question_level = $13, difficulty = $14, seen_count = $15, last_seen = $16, basis = $17,
+           sources = $18::jsonb, approach = $19, updated_at = now()
+         where id = $21::uuid and coalesce(tenant_id::text, '') = coalesce($1::text, '') and question_key = $20::text
+         returning *`,
+        [...vals, found[0].id],
+      );
+      return rowToInterviewQuestion(rows[0]!);
+    }
+    const insert = (withId: boolean) =>
+      this.q(
+        `insert into interview_question (${withId ? "id, " : ""}tenant_id, company_id, company_name, company_name_norm, archetype, level,
+           country, segment, round_type, text, topics, format, question_level, difficulty, seen_count, last_seen, basis,
+           sources, approach, question_key)
+         values (${withId ? "$21::uuid, " : ""}$1, (select c.id from company c where c.id = $2::uuid), $3, $4, $5, $6, $7, $8, $9, $10,
+           $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19, $20)
+         ${withId ? "on conflict (id) do nothing" : ""}
+         returning *`,
+        withId ? [...vals, q.id] : vals,
+      );
+    let { rows } = await insert(true);
+    if (!rows[0]) ({ rows } = await insert(false));
+    return rowToInterviewQuestion(rows[0]!);
+  }
+  async deleteInterviewQuestion(tenantId: string, id: string): Promise<void> {
+    await this.q("delete from interview_question where tenant_id = $1 and id = $2", [tenantId, id]);
+  }
 }
 
 // ── LLM key at rest ──
@@ -1274,6 +1394,7 @@ function rowToPosting(r: SqlRow): Posting {
     location, salary, experience, applyUrl: r.apply_url, jdEmbedding: parseJson(r.jd_embedding, null),
     salaryRaw: r.salary_raw ?? null, locationRaw: r.location_raw ?? null, salaryEstimate: parseJson<SalaryEstimate | null>(r.salary_estimate, null),
     postedByAgency: r.posted_by_agency ?? false, embedKey: r.embed_key ?? null,
+    interviewProcess: parseJson<InterviewProcess | null>(r.interview_process, null),
     postedAt: r.posted_at ?? null, // pre-migration rows → fall back to firstSeen downstream
     firstSeen: r.first_seen, lastSeen: r.last_seen, isActive: r.is_active, repostCount: r.repost_count,
     status: r.status ?? "active", invalidReason: r.invalid_reason ?? null, invalidatedAt: r.invalidated_at ?? null,
@@ -1390,6 +1511,30 @@ function rowToDiscoverySource(r: SqlRow): DiscoverySource {
     id: r.id, tenantId: r.tenant_id, label: r.label ?? "", config: parseJson(r.config, {} as DiscoverySource["config"]),
     configKey: r.config_key, enabled: r.enabled, lastRunAt: r.last_run_at ?? null, lastStatus: r.last_status ?? null,
     lastCount: r.last_count == null ? null : Number(r.last_count), lastError: r.last_error ?? null, createdAt: r.created_at,
+  };
+}
+const isoOrUndefined = (d: unknown): string | undefined => (d == null ? undefined : new Date(d as string | Date).toISOString());
+
+function rowScope(r: SqlRow): InterviewScope {
+  return {
+    companyId: r.company_id ?? null, companyName: r.company_name ?? null, archetype: r.archetype ?? null,
+    level: r.level ?? null, country: r.country ?? null, segment: r.segment ?? null,
+  };
+}
+function rowToInterviewReport(r: SqlRow): InterviewReport {
+  return {
+    id: r.id, tenantId: r.tenant_id ?? null, scope: rowScope(r), basis: r.basis, happenedAt: r.happened_at ?? null,
+    outcome: r.outcome ?? "unknown", process: parseJson(r.process, { rounds: [], timelineWeeks: null }),
+    sources: parseJson(r.sources, []), sourceKey: r.source_key,
+    createdAt: isoOrUndefined(r.created_at), updatedAt: isoOrUndefined(r.updated_at),
+  };
+}
+function rowToInterviewQuestion(r: SqlRow): InterviewQuestion {
+  return {
+    id: r.id, tenantId: r.tenant_id ?? null, scope: rowScope(r), roundType: r.round_type, text: r.text,
+    topics: r.topics ?? [], format: r.format ?? "other", level: r.question_level ?? null, difficulty: num(r.difficulty),
+    seenCount: Number(r.seen_count ?? 1), lastSeen: r.last_seen ?? null, basis: r.basis, sources: parseJson(r.sources, []),
+    approach: r.approach ?? null, createdAt: isoOrUndefined(r.created_at), updatedAt: isoOrUndefined(r.updated_at),
   };
 }
 function parseJson<T>(v: unknown, fallback: T): T {

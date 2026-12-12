@@ -5,8 +5,14 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   ProfilePrefs,
+  normCompany,
   type DiscoverySource,
   type Evidence,
+  type InterviewProcess,
+  type InterviewQuestion,
+  type InterviewReport,
+  type InterviewRound,
+  type InterviewScope,
   type Match,
   type Profile,
   type SavedSearch,
@@ -167,6 +173,46 @@ function postingFor(companyId: string, over: Partial<NewPosting> = {}): NewPosti
     applyUrl: null,
     jdEmbedding: null,
     dedupKey: `acme|backend|${randomUUID()}`,
+    ...over,
+  };
+}
+
+// ── interview research fixtures (fictional company, example.com sources) ──
+function roundOf(type: InterviewRound["type"], over: Partial<InterviewRound> = {}): InterviewRound {
+  return { type, label: null, format: null, durationMin: 60, difficulty: null, topics: [], platform: null, questionCount: null, quote: null, notes: null, ...over };
+}
+
+function reportFor(tenantId: string | null, scope: InterviewScope, over: Partial<InterviewReport> = {}): InterviewReport {
+  return {
+    id: randomUUID(),
+    tenantId,
+    scope,
+    basis: tenantId ? "agent" : "first_party",
+    happenedAt: "2026-03",
+    outcome: "unknown",
+    process: { rounds: [roundOf("online_assessment", { platform: "HackerRank" }), roundOf("dsa")], timelineWeeks: 3 },
+    sources: [{ kind: "web", url: "https://example.com/loops/1", fetchedAt: "2026-04-01T00:00:00.000Z", note: null }],
+    sourceKey: `https://example.com/loops/${randomUUID()}`,
+    ...over,
+  };
+}
+
+function questionFor(tenantId: string | null, scope: InterviewScope, over: Partial<InterviewQuestion> = {}): InterviewQuestion {
+  return {
+    id: randomUUID(),
+    tenantId,
+    scope,
+    roundType: "dsa",
+    text: "Find the longest substring without repeating characters.",
+    topics: ["dsa.sliding_window"],
+    format: "coding",
+    level: null,
+    difficulty: 3,
+    seenCount: 1,
+    lastSeen: "2026-02",
+    basis: tenantId ? "agent" : "first_party",
+    sources: [{ kind: "web", url: "https://example.com/q/a", fetchedAt: "2026-04-01T00:00:00.000Z", note: null }],
+    approach: null,
     ...over,
   };
 }
@@ -375,6 +421,103 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(await repo.listKnowledge(t1)).toHaveLength(2);
     await repo.deleteKnowledge(t1, d1.id);
     expect((await repo.listKnowledge(t1)).map((d) => d.title)).toEqual(["Wording rules"]);
+  });
+
+  it("interview reports: shared rows visible to all, own rows private, upsert by source key, delete only own", async () => {
+    const [t1, t2] = [await newTenant(), await newTenant()];
+    const co = await repo.upsertCompany({ name: "Fictional Widgets", nameNorm: `fictional-widgets-${randomUUID()}` });
+    const companyName = `Fictional Widgets ${randomUUID().slice(0, 8)}`; // a name no other test uses
+    const scope: InterviewScope = { companyId: co.id, companyName, archetype: "backend", level: "senior", country: "IN", segment: "product_company" };
+    const shared = await repo.saveInterviewReport(reportFor(null, scope, { sourceKey: `https://example.com/hiring/${randomUUID()}` }));
+    const own1 = await repo.saveInterviewReport(reportFor(t1, scope));
+    const own2 = await repo.saveInterviewReport(reportFor(t2, scope));
+
+    const forT1 = await repo.listInterviewReports(t1, { companyId: co.id });
+    expect(forT1.map((r) => r.id).sort()).toEqual([shared.id, own1.id].sort());
+    expect((await repo.listInterviewReports(t2, { companyId: co.id })).map((r) => r.id).sort()).toEqual([shared.id, own2.id].sort());
+    // by normalized name alone (research pasted before the company was registered matches too)
+    const byName = await repo.listInterviewReports(t1, { companyNameNorm: normCompany(companyName) });
+    expect(byName.map((r) => r.id).sort()).toEqual([shared.id, own1.id].sort());
+    const got = forT1.find((r) => r.id === own1.id)!;
+    expect(got).toMatchObject({ tenantId: t1, basis: "agent", happenedAt: "2026-03", outcome: "unknown", scope });
+    expect(got.process.rounds.map((r) => r.type)).toEqual(["online_assessment", "dsa"]);
+    expect(got.process.rounds[0]?.platform).toBe("HackerRank");
+    expect(got.sources[0]?.url).toBe("https://example.com/loops/1");
+
+    // same (tenant, sourceKey) → updated in place: original id kept, content replaced
+    const again = await repo.saveInterviewReport({ ...reportFor(t1, scope), sourceKey: own1.sourceKey, outcome: "offer" });
+    expect(again.id).toBe(own1.id);
+    const mine = (await repo.listInterviewReports(t1, { companyId: co.id })).filter((r) => r.tenantId === t1);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]?.outcome).toBe("offer");
+    // the same source key under another owner is a separate row
+    expect((await repo.saveInterviewReport({ ...reportFor(t2, scope), sourceKey: own1.sourceKey })).id).not.toBe(own1.id);
+
+    // a company id that isn't in the registry is stored as null (FK)
+    const ghost = await repo.saveInterviewReport(reportFor(t1, { ...scope, companyId: randomUUID() }));
+    expect(ghost.scope.companyId).toBeNull();
+
+    await repo.deleteInterviewReport(t2, own1.id); // another tenant's row → no-op
+    await repo.deleteInterviewReport(t1, shared.id); // a shared row → no-op
+    expect((await repo.listInterviewReports(t1, { companyId: co.id })).map((r) => r.id).sort()).toEqual([shared.id, own1.id].sort());
+    await repo.deleteInterviewReport(t1, own1.id);
+    expect((await repo.listInterviewReports(t1, { companyId: co.id })).map((r) => r.id)).toEqual([shared.id]);
+  });
+
+  it("interview questions: visibility, merge on the dedup key (new sources only bump seenCount), round filter, delete scoping", async () => {
+    const [t1, t2] = [await newTenant(), await newTenant()];
+    const co = await repo.upsertCompany({ name: "Fictional Widgets", nameNorm: `fictional-widgets-${randomUUID()}` });
+    const scope: InterviewScope = { companyId: co.id, companyName: `Fictional Widgets ${randomUUID().slice(0, 8)}`, archetype: "backend", level: null, country: null, segment: null };
+    const shared = await repo.saveInterviewQuestion(questionFor(null, scope, { text: "Design a rate limiter for a public API.", roundType: "system_design", format: "design", topics: ["hld.rate_limiting"] }));
+    const q1 = await repo.saveInterviewQuestion(questionFor(t1, scope));
+
+    // the same question again, from a source we already hold → not a new sighting
+    const same = await repo.saveInterviewQuestion(questionFor(t1, scope, { text: "Find the longest substring, without repeating characters!" }));
+    expect(same.id).toBe(q1.id);
+    expect(same.seenCount).toBe(1);
+    // from a new source → seenCount grows, sources merge, lastSeen is the later one
+    const bumped = await repo.saveInterviewQuestion(
+      questionFor(t1, scope, { lastSeen: "2026-05", sources: [{ kind: "reddit", url: "https://example.com/q/b", fetchedAt: "2026-05-02T00:00:00.000Z", note: null }] }),
+    );
+    expect(bumped).toMatchObject({ id: q1.id, seenCount: 2, lastSeen: "2026-05", text: q1.text });
+    expect(bumped.sources.map((s) => s.url).sort()).toEqual(["https://example.com/q/a", "https://example.com/q/b"]);
+
+    const listed = await repo.listInterviewQuestions(t1, { companyId: co.id });
+    expect(listed.map((q) => q.id).sort()).toEqual([shared.id, q1.id].sort());
+    expect(listed.find((q) => q.id === q1.id)).toMatchObject({ roundType: "dsa", format: "coding", topics: ["dsa.sliding_window"], difficulty: 3, basis: "agent" });
+    expect((await repo.listInterviewQuestions(t1, { companyId: co.id, roundType: "system_design" })).map((q) => q.id)).toEqual([shared.id]);
+    expect((await repo.listInterviewQuestions(t2, { companyId: co.id })).map((q) => q.id)).toEqual([shared.id]);
+
+    await repo.deleteInterviewQuestion(t2, q1.id); // not t2's → no-op
+    await repo.deleteInterviewQuestion(t1, shared.id); // shared → no-op
+    expect(await repo.listInterviewQuestions(t1, { companyId: co.id })).toHaveLength(2);
+    await repo.deleteInterviewQuestion(t1, q1.id);
+    expect((await repo.listInterviewQuestions(t1, { companyId: co.id })).map((q) => q.id)).toEqual([shared.id]);
+  });
+
+  it("a posting round-trips its JD-stated interview process; updatePostingNormalized rewrites it only when given", async () => {
+    const co = await repo.upsertCompany({ name: "Acme", nameNorm: `acme-${randomUUID()}`, atsType: "greenhouse", atsSlug: "acme" });
+    const process: InterviewProcess = {
+      rounds: [roundOf("recruiter_screen", { label: "Recruiter screen", quote: "Recruiter screen (30 min)" }), roundOf("system_design")],
+      totalRounds: 2,
+      timelineWeeks: null,
+      basis: "stated",
+      sources: [{ kind: "jd", url: null, fetchedAt: "2026-04-01T00:00:00.000Z", note: "the job description lists these steps" }],
+      reportCount: 0,
+      observedFrom: "2026-04-01T00:00:00.000Z",
+      observedTo: "2026-04-01T00:00:00.000Z",
+      confidence: 0.9,
+      scope: { companyId: null, companyName: "Acme", archetype: "backend", level: "mid", country: null, segment: null },
+      parseVersion: 1,
+    };
+    const p = await repo.upsertPosting(postingFor(co.id, { interviewProcess: process }));
+    expect((await repo.getPosting(p.id))?.interviewProcess).toEqual(process);
+    // omitted → kept
+    await repo.updatePostingNormalized(p.id, { location: p.location, postedByAgency: false });
+    expect((await repo.getPosting(p.id))?.interviewProcess?.rounds).toHaveLength(2);
+    // null → cleared
+    await repo.updatePostingNormalized(p.id, { location: p.location, postedByAgency: false, interviewProcess: null });
+    expect((await repo.getPosting(p.id))?.interviewProcess ?? null).toBeNull();
   });
 
   it("resumes are per tenant, upsert by slug/id, switch default, and persist on match rows", async () => {

@@ -1,5 +1,5 @@
 import type { FileStore, Repository } from "@jobflow/db";
-import type { Application } from "@jobflow/core";
+import type { Application, InterviewChip, InterviewProcess } from "@jobflow/core";
 import { isOnboarded } from "@jobflow/pipeline";
 import { buildApplyPlan, type ApplyPlan, type RecommendedResumeSummary } from "./apply.js";
 import { toCards, type FeedCard } from "./feed.js";
@@ -51,6 +51,10 @@ export interface JobDetail {
   application: Pick<Application, "id" | "status" | "nextAction" | "nextActionAt" | "submittedAt"> | null;
   drafts: Array<{ kind: string; source: "llm" | "builtin"; model: string; stale: boolean; createdAt: string }>;
   apply: JobApplyReadiness;
+  /** the card's interview chip (JD-stated process, else the labelled segment guess) */
+  interview: InterviewChip | null;
+  /** the process the JD itself states, rounds + verbatim quotes (null when it states none) — the full outlook is `getInterviewOutlook` */
+  interviewProcess: InterviewProcess | null;
 }
 
 export class JobNotFoundError extends Error {
@@ -112,5 +116,7 @@ export async function getJob(repo: Repository, files: FileStore | null, tenantId
       : null,
     drafts: drafts.map((d) => ({ kind: d.kind, source: d.source, model: d.model, stale: d.stale, createdAt: d.createdAt })),
     apply: applyReadiness(ap),
+    interview: card!.interview ?? null,
+    interviewProcess: posting.interviewProcess ?? null,
   };
 }

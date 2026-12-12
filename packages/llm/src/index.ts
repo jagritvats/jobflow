@@ -9,6 +9,7 @@ export * from "./markdown.js";
 export { redactSecrets } from "./redact.js";
 export { DEFAULT_MODELS } from "./models.js";
 export * from "./extract.js";
+export * from "./interview.js";
 
 import { localEmbed } from "@jobflow/core";
 import type { LlmProvider } from "./provider.js";

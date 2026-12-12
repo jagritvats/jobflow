@@ -20,6 +20,9 @@ import type {
   RoleArchetype,
   Generation,
   GenerationKind,
+  InterviewProcess,
+  InterviewQuestion,
+  InterviewReport,
   Job,
   ProfileSourceKind,
   JobRuntime,
@@ -298,6 +301,41 @@ export interface Repository {
   saveSyncRun(run: SyncRunRecord): Promise<void>;
   /** newest first */
   listSyncRuns(limit?: number): Promise<SyncRunRecord[]>;
+
+  // ── interview research (plan §3): tenant_id null = shared public-source rows, set = the tenant's own ──
+  /**
+   * Reports visible to `tenantId`: shared rows (tenant null) + its own, for a company (by id OR
+   * normalized name — either matching counts; neither given = all visible), newest first.
+   */
+  listInterviewReports(tenantId: string, filter?: InterviewReportFilter): Promise<InterviewReport[]>;
+  /**
+   * Upsert by (tenantId ?? shared, sourceKey): an existing row keeps its id and createdAt and
+   * takes everything else from `r`. Returns the stored row.
+   */
+  saveInterviewReport(r: InterviewReport): Promise<InterviewReport>;
+  /** delete one of the tenant's OWN reports (shared rows and other tenants' are never touched). */
+  deleteInterviewReport(tenantId: string, id: string): Promise<void>;
+  /** questions visible to `tenantId` (shared + own), filtered like reports, plus an optional round type. */
+  listInterviewQuestions(tenantId: string, filter?: InterviewQuestionFilter): Promise<InterviewQuestion[]>;
+  /**
+   * Upsert by (tenantId ?? shared, `questionKey(scope, text)`): a new row is inserted; an existing
+   * one is merged with `mergeQuestion` (core) — seenCount grows only with a source it didn't hold,
+   * sources merge, lastSeen is the later. Returns the stored row.
+   */
+  saveInterviewQuestion(q: InterviewQuestion): Promise<InterviewQuestion>;
+  /** delete one of the tenant's OWN questions. */
+  deleteInterviewQuestion(tenantId: string, id: string): Promise<void>;
+}
+
+export interface InterviewReportFilter {
+  companyId?: string | null;
+  companyNameNorm?: string | null;
+  /** default 200 */
+  limit?: number;
+}
+
+export interface InterviewQuestionFilter extends InterviewReportFilter {
+  roundType?: string | null;
 }
 
 /** what a re-normalize rewrites on a stored posting (`updatePostingNormalized`). */
@@ -316,6 +354,8 @@ export interface PostingNormalizedPatch {
   experience?: ExperienceRange;
   /** the stage-1 dedup key recomputed from the above (the don't-double-apply guard reads it) */
   dedupKey?: string;
+  /** the JD-stated interview process re-parsed (null = the JD states none) */
+  interviewProcess?: InterviewProcess | null;
 }
 
 /** sync-run history kept in the store (older rows are pruned on save) */

@@ -20,8 +20,10 @@
  *     frameworks, Swift / C / R …) with requirements + asked years re-read; whole multi-word
  *     cities ("San Francisco Bay Area", not "San"); cross-region remote country lists are
  *     `country_only`; dedup key recomputed.
+ * 4 = the interview process a JD states (`parseInterviewProcess`, INTERVIEW_PARSE_VERSION 1)
+ *     parsed onto stored postings — bump this again whenever INTERVIEW_PARSE_VERSION moves.
  */
-export const NORMALIZE_VERSION = 3;
+export const NORMALIZE_VERSION = 4;
 
 /** the `store_meta` key the version is recorded under. */
 export const NORMALIZE_VERSION_KEY = "normalize_version";

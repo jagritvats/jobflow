@@ -99,7 +99,9 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual(
       [
+        "add_interview_notes",
         "draft_document",
+        "get_interview_outlook",
         "get_job",
         "jobflow_status",
         "list_applications",
@@ -111,6 +113,7 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
         "run_saved_search",
         "save_search",
         "search_jobs",
+        "save_interview_research",
         "sync_sources",
         "track_application",
       ].sort(),
@@ -124,13 +127,13 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
       expect(typeof t.annotations?.openWorldHint, t.name).toBe("boolean");
     }
     const ann = Object.fromEntries(tools.map((t) => [t.name, t.annotations!]));
-    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications", "list_resumes", "list_knowledge"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
-    for (const n of ["track_application", "save_search", "sync_sources", "draft_document", "prepare_application"]) expect(ann[n]!.readOnlyHint, n).toBe(false);
+    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications", "list_resumes", "list_knowledge", "get_interview_outlook"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
+    for (const n of ["track_application", "save_search", "sync_sources", "draft_document", "prepare_application", "save_interview_research", "add_interview_notes"]) expect(ann[n]!.readOnlyHint, n).toBe(false);
     for (const n of ["search_jobs", "sync_sources", "run_saved_search"]) expect(ann[n]!.openWorldHint, n).toBe(true);
     expect(ann.list_jobs!.openWorldHint).toBe(false);
 
     const { prompts } = await client.listPrompts();
-    expect(prompts.map((p) => p.name).sort()).toEqual(["tailor_application", "triage_jobs"]);
+    expect(prompts.map((p) => p.name).sort()).toEqual(["research_interviews", "tailor_application", "triage_jobs"]);
     const { resources } = await client.listResources();
     expect(resources.map((r) => r.uri)).toContain("jobflow://profile");
     expect(resources.some((r) => r.uri.startsWith("jobflow://job/"))).toBe(true);
@@ -400,6 +403,124 @@ describe("list_knowledge", () => {
     expect(forJob.structuredContent.forJob.rules).toEqual(["Voice"]);
     expect(forJob.structuredContent.forJob.notes.every((n: { title: string }) => n.title !== "Private draft")).toBe(true);
     expect(JSON.stringify(forJob.structuredContent)).not.toContain("idempotent writes");
+  });
+});
+
+describe("interview research", () => {
+  const BASES = ["stated", "user", "reported", "agent", "first_party", "guess"];
+  type Q = { text: string; own: boolean; basis: string; sources: Array<{ url: string | null }> };
+  const allQuestions = (o: { questions: Array<{ items: Q[] }> }): Q[] => o.questions.flatMap((g) => g.items);
+
+  it("get_interview_outlook: every job has a process with its basis named; a guess says it's a guess", async () => {
+    const { client, postings } = await fixture();
+    const r = await call(client, "get_interview_outlook", { job: postings[0]!.id.slice(0, 8) });
+    expect(r.isError).toBeFalsy();
+    const o = r.structuredContent;
+    expect(o.postingId).toBe(postings[0]!.id);
+    expect(BASES).toContain(o.best.basis);
+    expect(o.best.basisLabel.length).toBeGreaterThan(3);
+    expect(Array.isArray(o.best.rounds)).toBe(true);
+    expect(Array.isArray(o.alternatives)).toBe(true);
+    expect(Array.isArray(o.gaps)).toBe(true);
+    if (o.best.basis === "guess") {
+      expect(o.best.basisLabel).toMatch(/GUESS/);
+      expect(text(r)).toMatch(/GUESS/);
+    }
+    expect(text(r)).toMatch(/never changes a score/);
+  });
+
+  it("get_interview_outlook takes a company (+ role/level/country); no target or a bad level is a tool error", async () => {
+    const { client } = await fixture();
+    const c = await call(client, "get_interview_outlook", { company: "Acme Pay", role: "backend", country: "in" });
+    expect(c.isError).toBeFalsy();
+    expect(c.structuredContent.postingId).toBeNull();
+    expect(BASES).toContain(c.structuredContent.best.basis);
+
+    const none = await call(client, "get_interview_outlook", {});
+    expect(none.isError).toBe(true);
+    expect(text(none)).toMatch(/job .* or a company/i);
+
+    const badLevel = await call(client, "get_interview_outlook", { company: "Acme Pay", level: "wizard" });
+    expect(badLevel.isError).toBe(true);
+    expect(text(badLevel)).toMatch(/unknown level/);
+  });
+
+  it("save_interview_research's description carries the sourcing rules", async () => {
+    const { client } = await fixture();
+    const { tools } = await client.listTools();
+    const d = tools.find((t) => t.name === "save_interview_research")!.description!;
+    expect(d).toMatch(/source URL/i);
+    expect(d).toMatch(/300 characters/);
+    expect(d).toMatch(/never copy/i);
+    expect(d).toMatch(/unknowns/);
+  });
+
+  it("save_interview_research keeps sourced items, rejects unsourced ones with a reason, and lists unknowns", async () => {
+    const { client, postings } = await fixture();
+    const job = postings[0]!; // Acme Pay (fictional)
+    const submission = {
+      company: job.companyName,
+      role: "Backend Engineer",
+      country: "IN",
+      process: {
+        rounds: [{ type: "online_assessment", durationMin: 90, platform: "HackerRank" }, { type: "dsa" }, { type: "hiring_manager" }],
+        sources: [{ kind: "web", url: "https://example.com/acme-pay/interview-process" }],
+      },
+      questions: [
+        { roundType: "dsa", text: "Merge overlapping time intervals and return the merged list.", sources: [{ kind: "web", url: "https://example.com/acme-pay/q1" }] },
+        { roundType: "dsa", text: "Find the longest substring without repeating characters." },
+      ],
+      unknowns: ["how many questions the online assessment has"],
+    };
+    const r = await call(client, "save_interview_research", { submission, job: job.id });
+    expect(r.isError).toBeFalsy();
+    const out = r.structuredContent;
+    expect(out.kept.questions).toBeGreaterThanOrEqual(1);
+    expect(out.rejected.length).toBeGreaterThanOrEqual(1);
+    for (const x of out.rejected) {
+      expect(typeof x.item).toBe("string");
+      expect(x.reason.length).toBeGreaterThan(0);
+    }
+    expect(out.unknowns).toContain("how many questions the online assessment has");
+    expect(text(r)).toMatch(/Rejected/);
+
+    // the kept question shows up in the job's outlook as the user's own, with its source
+    const o = await call(client, "get_interview_outlook", { job: job.id });
+    const mine = allQuestions(o.structuredContent).find((q) => /overlapping time intervals/.test(q.text));
+    expect(mine).toBeDefined();
+    expect(mine!.own).toBe(true);
+    expect(mine!.basis).toBe("agent");
+    expect(mine!.sources.some((s) => s.url === "https://example.com/acme-pay/q1")).toBe(true);
+    // the unsourced one never lands
+    expect(allQuestions(o.structuredContent).some((q) => /longest substring/.test(q.text))).toBe(false);
+  });
+
+  it("add_interview_notes stores the user's own loop offline (no model needed)", async () => {
+    const { client, postings } = await fixture();
+    const r = await call(client, "add_interview_notes", {
+      job: postings[1]!.id,
+      text: "Round 1: online test, 90 minutes, three problems on arrays and graphs. Round 2: system design, a URL shortener. Round 3: hiring manager, past projects.",
+    });
+    expect(r.isError).toBeFalsy();
+    expect(typeof r.structuredContent.kept.process).toBe("boolean");
+    expect(Array.isArray(r.structuredContent.rejected)).toBe(true);
+
+    const neither = await call(client, "add_interview_notes", { text: "Round 1: an online test with three problems, ninety minutes." });
+    expect(neither.isError).toBe(true);
+  });
+
+  it("research_interviews carries the research prompt and points at save_interview_research", async () => {
+    const { client, postings } = await fixture();
+    const byCompany = await client.getPrompt({ name: "research_interviews", arguments: { company: "Acme Pay", role: "Backend engineer", country: "IN" } });
+    const body = byCompany.messages.map((m) => (m.content.type === "text" ? m.content.text : "")).join("\n");
+    expect(body).toContain("Acme Pay");
+    expect(body).toContain("save_interview_research");
+    expect(body).toMatch(/unknowns/);
+    expect(body).not.toContain(SECRET);
+
+    const byJob = await client.getPrompt({ name: "research_interviews", arguments: { job: postings[0]!.id } });
+    const jobBody = byJob.messages.map((m) => (m.content.type === "text" ? m.content.text : "")).join("\n");
+    expect(jobBody).toContain(`"job": "${postings[0]!.id}"`);
   });
 });
 

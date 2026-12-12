@@ -18,6 +18,7 @@ import * as discovery from "./commands/discovery.js";
 import * as sync from "./commands/sync.js";
 import * as feed from "./commands/feed.js";
 import * as tailor from "./commands/tailor.js";
+import * as interview from "./commands/interview.js";
 import * as apply from "./commands/apply.js";
 import * as track from "./commands/track.js";
 import * as doctor from "./commands/doctor.js";
@@ -68,6 +69,7 @@ The loop:
   jobflow search "backend" --remote    …or search live right now
   jobflow show 1                       3. one job in full: fit, description, apply checklist
   jobflow tailor 1                     4. a résumé/letter grounded in your own material
+  jobflow interview 1                  …the hiring process and past questions, with sources
   jobflow apply 1 --fill               5. pre-fill the form; YOU review and submit
   jobflow track                        6. your applications and follow-ups
 
@@ -90,6 +92,7 @@ Row numbers (1, 2, …) refer to the last feed/search/track listing. Docs: docs/
   renormalize.register(program, ctx);
   feed.register(program, ctx);
   tailor.register(program, ctx);
+  interview.register(program, ctx);
   apply.register(program, ctx);
   track.register(program, ctx);
   doctor.register(program, ctx);

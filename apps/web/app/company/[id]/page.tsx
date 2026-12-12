@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { AppFrame } from "@/components/AppFrame";
 import { Icon } from "@/components/ui";
+import { InterviewPanel } from "@/components/InterviewPanel";
 import { notFound } from "next/navigation";
 import { LEVELS_ATTRIBUTION } from "@jobflow/adapters";
 import { describePay, formatSalary, payDisplayOptions, type FormatPayOptions, type Posting } from "@jobflow/core";
@@ -113,6 +114,11 @@ export default async function CompanyPage({ params }: { params: Promise<{ id: st
             </div>
           )}
         </section>
+      </div>
+
+      {/* company-wide interview outlook: loads after the page renders */}
+      <div className="company-interview">
+        <InterviewPanel companyId={company.id} companyName={company.name} />
       </div>
 
       <section className="card-block" style={{ marginTop: 16 }}>
