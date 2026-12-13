@@ -227,6 +227,29 @@ export const InterviewResearchSubmission = z.object({
 });
 export type InterviewResearchSubmission = z.infer<typeof InterviewResearchSubmission>;
 
+/** One of the caller's own reports, as the outlook lists it (so it can be shown and deleted). */
+export interface InterviewOwnReport {
+  id: string;
+  basis: InterviewBasis;
+  happenedAt: string | null;
+  outcome: InterviewReport["outcome"];
+  /** the round sequence, for a one-line summary */
+  rounds: RoundType[];
+  sources: InterviewSource[];
+  archetype: InterviewScope["archetype"];
+  updatedAt: string | null;
+}
+
+/** One of the caller's own questions, as the outlook lists it. */
+export interface InterviewOwnQuestion {
+  id: string;
+  basis: InterviewBasis;
+  roundType: RoundType;
+  text: string;
+  sources: InterviewSource[];
+  updatedAt: string | null;
+}
+
 /** What the service returns for a job: the best process plus everything else we know. */
 export interface InterviewOutlook {
   postingId: string | null;
@@ -243,4 +266,9 @@ export interface InterviewOutlook {
   gaps: string[];
   /** when the freshest underlying source was read. */
   freshAt: string | null;
+  /**
+   * The caller's OWN items for this company (their notes, captures, agent research), with ids
+   * so a surface can list and delete them. Shared rows (tenant null) never appear here.
+   */
+  own: { reports: InterviewOwnReport[]; questions: InterviewOwnQuestion[] };
 }

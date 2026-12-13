@@ -20,6 +20,21 @@ All notable changes to JobFlow are documented here. The format follows
   company>`, `interview prompt | import | note | rm`; MCP `get_interview_outlook`,
   `save_interview_research`, `add_interview_notes`. It never affects a score or a filter.
   Guide: [Interview research](docs/guides/interview-research.md).
+- **Capture this interview** (browser extension 0.3.0): on an AmbitionBox, Glassdoor,
+  GeeksforGeeks or LeetCode Discuss interview page, the popup offers to capture the experience
+  you're viewing (select one if the page lists several). It runs only when you click, reads
+  only that tab (`activeTab` + `scripting`, no new host permissions), and sends the text to
+  your JobFlow app's notes route, which keeps only the structure, labelled "reported" with
+  the page link and site, private to you. Tick "This is my own interview" for your own write-up.
+- **A company's own hiring page**: `jobflow interview fetch <url> --company <name>`, or the
+  company page's Interview → Research more, reads a public "how we hire" page and keeps the
+  steps it lists, labelled "from the company's hiring page" with the page as the source.
+  Shared when the page is on the company's own domain, private otherwise. AmbitionBox,
+  Glassdoor, LinkedIn and Naukri are refused (also behind a redirect); candidate write-up
+  sites point you to `interview note --reported`.
+- **Your notes & research**: the Interview panel (job and company pages) lists your own
+  reports and questions with a delete button; `jobflow interview <job|company>` lists them
+  under "yours" with their ids. The outlook carries them as `own`.
 - **Knowledge base**: keep long-form notes about yourself (the full story behind each job,
   projects, research, an answer bank, positioning) and your wording rules. `jobflow kb import`
   takes Markdown files or folders (front matter: `title`, `tags`, `kind: rules`,
@@ -69,6 +84,10 @@ All notable changes to JobFlow are documented here. The format follows
 - **Lighter reads**: counts use count queries, and match lists no longer carry embeddings.
   A sync's pay-estimate step reads the posting table once instead of up to five times, and
   id lookups and rechecks no longer load every posting.
+- **Interview round names** come from one place (`ROUND_LABEL` / `ROUND_SHORT` /
+  `BASIS_LABEL` in `@jobflow/core`), so the web, the CLI and MCP say the same thing: e.g. "DSA
+  / coding" and "HLD" on cards everywhere. A company's hiring page no longer counts as a
+  candidate report.
 
 ### Fixed
 - **Next dev reloads** no longer lose the local database: the lock recognises its own process

@@ -26,7 +26,9 @@ job**.
     how many reports mention it (`seen ×3`) and a link to the source;
   - **other accounts**: weaker or differently scoped processes we also hold;
   - **still unknown**: what nobody has found yet, in plain words;
-  - **Research more**: the three ways to add to it (below).
+  - **Your notes & research**: your own reports and questions (pasted notes, captures, your
+    agent's research), each with a **delete** button;
+  - **Research more**: the ways to add to it (below).
 - **The company page** has the same panel, company-wide.
 - **The CLI** has `jobflow interview <job | company>`, and **MCP** has
   `get_interview_outlook`.
@@ -49,7 +51,7 @@ Every job gets at least a guess, so the panel is never empty. A guess always say
 and uses the dashed "estimate" style that estimated pay also uses. Research anything that
 matters to you, then replace the guess with something sourced.
 
-## Three ways to research more
+## Ways to research more
 
 ### 1. Your AI agent, over MCP
 
@@ -92,6 +94,50 @@ JobFlow reads the structure from it (rounds, lengths, short paraphrased question
 **that**, not the text. With a model configured ([LLM providers](llm-providers.md)) the model
 reads it. Without one, a built-in reader does. Your own loop is labelled "Your loop". Someone
 else's write-up is labelled "reported".
+
+### 4. Capture it from the page you're reading (browser extension)
+
+On an interview-experience page on **AmbitionBox, Glassdoor, GeeksforGeeks or LeetCode
+Discuss**, open the JobFlow extension's popup. It shows **Capture this interview**, with the
+company and role filled in from the page when it can tell (edit them if they're wrong).
+
+1. If the page lists several experiences, **select the one you want** first. Otherwise the
+   whole visible page is read as one.
+2. Press **Capture this interview**.
+
+The extension reads the visible text of that one tab, trims it and caps it at 20,000
+characters, and sends it, with the page link, the site and the company and role, to your
+JobFlow app (the same notes route as option 3). The app keeps only the structure, labelled
+**reported** (someone else's experience) with the page as its source, private to you. Tick
+**This is my own interview** when it's your own write-up, and it's labelled "Your loop"
+instead.
+
+It runs only when you click, and only on the page in front of you: the extension uses
+`activeTab` + `scripting`, so it needs no standing permission for these sites, and it never
+crawls, schedules or opens pages on its own. Set the app's address (and an API token, when
+login is on) in the extension's options.
+
+### 5. The company's own hiring page
+
+Many companies publish a "how we hire" page. Give JobFlow its link: on the **company page**,
+**Interview → Research more → The company's own hiring page**, or:
+
+```bash
+jobflow interview fetch https://acme.example/careers/how-we-hire --company "Acme Pay"
+```
+
+JobFlow fetches the page once (through its guarded fetcher: no private addresses, a size cap,
+a timeout), reads the steps it lists the same way it reads a job description's process, and
+keeps them labelled **from the company's hiring page**, with the page as the source. If the
+page doesn't describe its steps clearly, nothing is kept and it says so.
+
+- A page on the **company's own domain** is public data, so it's **shared** like a JD-stated
+  process. A page anywhere else rests on your word and stays **private** to you.
+- **AmbitionBox, Glassdoor, LinkedIn and Naukri are refused**, before any request and also
+  behind a redirect: JobFlow never fetches those sites from the server. Capture them with the
+  extension instead (option 4).
+- Candidate write-up sites (GeeksforGeeks, LeetCode, Reddit, Blind) aren't the company's page:
+  add those as someone else's experience (option 3 with `--reported`, or option 4).
 
 ## The research rules
 
@@ -150,13 +196,16 @@ Round types: `recruiter_screen`, `resume_walkthrough`, `online_assessment`, `dsa
 - **Your research stays private to you**: your own loops, your agent's research and anything
   you paste. On a shared JobFlow instance no other user sees it.
 - **Processes stated in a job description are shared**, like the postings themselves. They are
-  public information.
-- **Delete your own items** with the **delete** button next to a question, the **Undo** after
-  an import, or `jobflow interview rm question|report <id>` (ids are in `--json` output).
-  Shared JD-stated data can't be deleted this way.
-- **Tier-3 sites aren't scraped.** In this release JobFlow doesn't read AmbitionBox or
-  Glassdoor interview pages itself. Your agent may read them with its own tools, under the
-  rules above. JobFlow's own collection stays within the [tier boundary](../legal-and-ethics.md).
+  public information. So is a company's hiring page on its own domain.
+- **Delete your own items** from **Your notes & research** in the Interview panel, with the
+  **delete** button next to a question, the **Undo** after an import, or
+  `jobflow interview rm question|report <id>` (the CLI lists your items and their ids under
+  "yours"). Shared data can't be deleted this way.
+- **Tier-3 sites aren't scraped.** JobFlow never fetches AmbitionBox, Glassdoor, LinkedIn or
+  Naukri from the server and doesn't crawl them on a schedule. The only way their interview
+  pages reach JobFlow is you capturing a page you're viewing with the extension, and then only
+  its structure is kept. Your agent may read them with its own tools, under the rules above.
+  JobFlow's own collection stays within the [tier boundary](../legal-and-ethics.md).
 
 ## CLI
 
@@ -167,7 +216,8 @@ jobflow interview 3 --json                           # the whole outlook as JSON
 jobflow interview prompt 3                           # the research prompt, raw, for piping
 jobflow interview import reply.json [--job 3]        # or: … | jobflow interview import -
 jobflow interview note 3 --file my-loop.md [--reported --url …]
-jobflow interview rm question 0b5c…                  # a full id
+jobflow interview fetch https://acme.example/how-we-hire --company "Acme Pay"
+jobflow interview rm question 0b5c…                  # a full id (listed under "yours")
 ```
 
 A job reference is a row number, an id or an id prefix, as for every command. Anything else is

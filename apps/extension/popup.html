@@ -12,6 +12,14 @@
       .err { color: #f2b35e; font-size: 11px; margin-top: 8px; }
       .note { color: #5d635f; font-size: 10.5px; margin-top: 10px; }
       a { color: #6ea8f2; cursor: pointer; }
+      .iv { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(180,200,190,.18); }
+      .iv h2 { font: 600 12px ui-monospace, monospace; margin: 0 0 6px; color: #5ef2a0; }
+      .iv label { display: block; margin-top: 6px; color: #9aa09a; font-size: 11px; }
+      .iv input[type=text] { box-sizing: border-box; width: 100%; margin-top: 2px; padding: 5px 6px; background: #0c0e12; color: #e7e4da; border: 1px solid rgba(180,200,190,.25); border-radius: 5px; font: inherit; }
+      .iv .chk { display: flex; gap: 6px; align-items: center; }
+      .iv button { margin-top: 10px; width: 100%; background: rgba(94,242,160,.08); color: #5ef2a0; border: 1px solid #2f6f4d; border-radius: 6px; padding: 7px; cursor: pointer; font: inherit; }
+      .iv button:disabled { opacity: .6; cursor: default; }
+      .ok { color: #5ef2a0; font-size: 11px; margin-top: 8px; }
     </style>
   </head>
   <body>
@@ -22,6 +30,20 @@
     <div class="row"><span>autosubmit</span><span class="off">false · locked</span></div>
     <div class="row"><span>tier-3 sources</span><span id="f-t3" class="off">—</span></div>
     <div id="err" class="err" hidden></div>
+
+    <!-- shown only on an interview-experience page (AmbitionBox, Glassdoor, GeeksforGeeks, LeetCode Discuss) -->
+    <section id="iv" class="iv" hidden>
+      <h2>Capture this interview</h2>
+      <label>Company <input id="iv-company" type="text" maxlength="200" autocomplete="off" /></label>
+      <label>Role <span class="off">(optional)</span> <input id="iv-role" type="text" maxlength="120" autocomplete="off" /></label>
+      <label class="chk"><input id="iv-own" type="checkbox" /> This is my own interview</label>
+      <button id="iv-capture" type="button">Capture this interview</button>
+      <div id="iv-status" class="note" role="status" aria-live="polite"></div>
+      <div class="note">
+        Page lists several experiences? Select one first. Only the rounds, timings and short questions are kept, private to you —
+        never the text itself.
+      </div>
+    </section>
     <div class="note">
       Form-fill + Tier-3 cron are separate, flag-guarded, default off.
       Open the <a id="app-link" target="_blank" rel="noopener">JobFlow app</a> ·

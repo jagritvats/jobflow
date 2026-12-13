@@ -1,61 +1,12 @@
-import { INTERVIEW_TOPICS, type CompanySegment, type InterviewBasis, type InterviewProcess, type RoundType } from "@jobflow/core";
+import { INTERVIEW_TOPICS, ROUND_LABEL, ROUND_SHORT, type CompanySegment, type InterviewBasis, type InterviewProcess, type RoundType } from "@jobflow/core";
 import type { Tone } from "@/components/ui";
 
 /**
  * Words for interview research, shared by the feed card chip, the job page panel and the
  * company page. Client-safe (no server imports). Every process the UI shows names its basis
  * in plain words, and a guess always reads as a guess (it gets the dashed "estimate" badge).
+ * Round names are core's `ROUND_LABEL` / `ROUND_SHORT`, so the web, the CLI and MCP agree.
  */
-
-/** "Online assessment", "Machine coding", … — the round's full name */
-export const ROUND_LABEL: Record<RoundType, string> = {
-  recruiter_screen: "Recruiter screen",
-  resume_walkthrough: "Résumé walkthrough",
-  online_assessment: "Online assessment",
-  dsa: "Data structures & algorithms",
-  machine_coding: "Machine coding",
-  lld: "Low-level design",
-  system_design: "System design",
-  ai_system_design: "AI system design",
-  ai_assisted_coding: "AI-assisted coding",
-  take_home: "Take-home",
-  pair_programming: "Pair programming",
-  domain_deep_dive: "Domain deep dive",
-  project_deep_dive: "Project deep dive",
-  behavioral: "Behavioural",
-  hiring_manager: "Hiring manager",
-  founder_cto: "Founder / CTO",
-  bar_raiser: "Bar raiser",
-  hr_offer: "HR / offer",
-  presentation: "Presentation",
-  reference_check: "Reference check",
-  other: "Other",
-};
-
-/** "OA", "DSA", "HM" — the card chip's compact sequence */
-export const ROUND_SHORT: Record<RoundType, string> = {
-  recruiter_screen: "Screen",
-  resume_walkthrough: "Résumé",
-  online_assessment: "OA",
-  dsa: "DSA",
-  machine_coding: "MC",
-  lld: "LLD",
-  system_design: "SD",
-  ai_system_design: "AI SD",
-  ai_assisted_coding: "AI coding",
-  take_home: "Take-home",
-  pair_programming: "Pair",
-  domain_deep_dive: "Domain",
-  project_deep_dive: "Project",
-  behavioral: "Behavioural",
-  hiring_manager: "HM",
-  founder_cto: "Founder",
-  bar_raiser: "Bar raiser",
-  hr_offer: "HR",
-  presentation: "Talk",
-  reference_check: "Refs",
-  other: "Other",
-};
 
 const SEGMENT_LABEL: Record<CompanySegment, string> = {
   big_tech: "big tech",
@@ -67,9 +18,11 @@ const SEGMENT_LABEL: Record<CompanySegment, string> = {
   unknown: "this kind of company",
 };
 
+/** "Online assessment", "Machine coding", … — the round's full name (core's words) */
 export function roundLabel(t: RoundType | string): string {
   return ROUND_LABEL[t as RoundType] ?? t.replace(/_/g, " ");
 }
+/** "OA", "DSA", "HM" — the card chip's compact sequence */
 export function roundShort(t: RoundType | string): string {
   return ROUND_SHORT[t as RoundType] ?? t.replace(/_/g, " ");
 }

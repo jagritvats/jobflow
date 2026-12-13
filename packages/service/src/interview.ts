@@ -1,3 +1,4 @@
+import { safeFetchText } from "@jobflow/adapters";
 import type { Repository } from "@jobflow/db";
 import {
   ROUND_LABEL,
@@ -8,6 +9,11 @@ import {
   countryFromText,
   extractInterviewReportFromText,
   groupQuestionsByRound,
+  hiringPageProcess,
+  hiringPageRefusal,
+  isCompanyOwnPage,
+  isTier3Url,
+  sourceKindForUrl,
   interviewResearchPrompt,
   levelFromText,
   newUuid,
@@ -21,11 +27,14 @@ import {
   sha256Hex,
   similarQuestions,
   type InterviewOutlook,
+  type InterviewOwnQuestion,
+  type InterviewOwnReport,
   type InterviewProcess,
   type InterviewQuestion,
   type InterviewReport,
   type InterviewRound,
   type InterviewScope,
+  type InterviewSourceKind,
   type NormalizedResearch,
   type Posting,
 } from "@jobflow/core";
@@ -34,7 +43,7 @@ import { JobNotFoundError } from "./jobs.js";
 import { ensureTenant } from "./tenant.js";
 
 /**
- * Interview research (plan §4, M1 + M2) — one API for the web Interview panel, `jobflow
+ * Interview research (plan §4, M1–M3) — one API for the web Interview panel, `jobflow
  * interview` / `jobflow research`, and the MCP tools. Every call takes the CALLER's tenant
  * (invariant #7): what a tenant imports (their loops, their agent's research, pasted notes) is
  * stored tenant-scoped and private; shared rows (tenant null) are only ever public-source data.
@@ -134,7 +143,9 @@ function gapsFor(
   const observed = [best, ...alternatives].filter((p) => p.basis !== "guess");
   const gaps: string[] = [];
   if (posting && !posting.interviewProcess) gaps.push("The job description doesn't describe its interview process.");
-  if (!reports.length) gaps.push(`No reported interview loops for ${name} yet — research it or paste an experience to replace the typical process.`);
+  // a company's hiring page is what it says it does, not anyone's loop
+  const loops = reports.filter((r) => r.basis !== "first_party");
+  if (!loops.length) gaps.push(`No reported interview loops for ${name} yet — research it or paste an experience to replace the typical process.`);
   if (best.basis === "guess") gaps.push(`The rounds shown are typical for ${SEGMENT_LABEL[scope.segment ?? "unknown"]}, not ${name} data.`);
   const oa = observed.flatMap((p) => p.rounds).find(isOa);
   if (oa) {
@@ -144,11 +155,11 @@ function gapsFor(
   if (best.basis !== "guess" && best.rounds.some((r) => r.durationMin == null)) gaps.push("Some round durations are unknown.");
   if (best.timelineWeeks == null) gaps.push("How long the process takes (first call to offer) is unknown.");
   if (!questions.length) gaps.push(`No past questions for ${name} yet.`);
-  const newest = Math.max(0, ...reports.map((r) => ms(r.happenedAt) || 0).filter(Number.isFinite));
-  if (reports.length && newest && now - newest > 730 * 86_400_000) {
+  const newest = Math.max(0, ...loops.map((r) => ms(r.happenedAt) || 0).filter(Number.isFinite));
+  if (loops.length && newest && now - newest > 730 * 86_400_000) {
     gaps.push(`The newest report is from ${new Date(newest).toISOString().slice(0, 7)} — processes change; look for something recent.`);
   }
-  if (scope.archetype && reports.length && !reports.some((r) => r.scope.archetype === scope.archetype)) {
+  if (scope.archetype && loops.length && !loops.some((r) => r.scope.archetype === scope.archetype)) {
     gaps.push(`No reports for ${scope.archetype.replace(/_/g, " ")} roles specifically.`);
   }
   return gaps;
@@ -160,6 +171,40 @@ function freshAtOf(processes: InterviewProcess[], questions: InterviewQuestion[]
     ...questions.map((q) => ms(q.updatedAt ?? q.lastSeen)),
   ].filter(Number.isFinite);
   return ts.length ? new Date(Math.max(...ts)).toISOString() : null;
+}
+
+const isoOf = (d: unknown): string | null => {
+  if (d == null || d === "") return null;
+  const t = new Date(d as string | Date);
+  return Number.isNaN(t.getTime()) ? null : t.toISOString();
+};
+
+/** the caller's own rows (never shared ones), newest first — what "Your notes & research" lists */
+function ownItems(
+  tenantId: string,
+  reports: InterviewReport[],
+  questions: InterviewQuestion[],
+): { reports: InterviewOwnReport[]; questions: InterviewOwnQuestion[] } {
+  const newest = <T extends { updatedAt: string | null }>(a: T, b: T) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+  return {
+    reports: reports
+      .filter((r) => r.tenantId === tenantId)
+      .map((r) => ({
+        id: r.id,
+        basis: r.basis,
+        happenedAt: r.happenedAt,
+        outcome: r.outcome,
+        rounds: r.process.rounds.map((x) => x.type),
+        sources: r.sources,
+        archetype: r.scope.archetype,
+        updatedAt: isoOf(r.updatedAt ?? r.createdAt),
+      }))
+      .sort(newest),
+    questions: questions
+      .filter((q) => q.tenantId === tenantId)
+      .map((q) => ({ id: q.id, basis: q.basis, roundType: q.roundType, text: q.text, sources: q.sources, updatedAt: isoOf(q.updatedAt ?? q.createdAt) }))
+      .sort(newest),
+  };
 }
 
 async function outlookFor(repo: Repository, tenantId: string, scope: InterviewScope, posting: Posting | null): Promise<InterviewOutlook> {
@@ -188,6 +233,7 @@ async function outlookFor(repo: Repository, tenantId: string, scope: InterviewSc
     questions: groupQuestionsByRound(ranked),
     gaps: gapsFor(scope, best, alternatives, posting, reports, questions, Date.now()),
     freshAt: freshAtOf([best, ...alternatives], questions),
+    own: ownItems(tenantId, reports, questions),
   };
 }
 
@@ -350,6 +396,17 @@ export async function importInterviewResearch(
 
 // ── pasted notes ──
 
+/** kinds a captured / pasted page may claim — never our own provenance words (user, agent, prior, jd) */
+const CAPTURE_KINDS = new Set<InterviewSourceKind>(["ambitionbox", "glassdoor", "leetcode", "gfg", "reddit", "blind", "company_page", "web"]);
+
+/** the source kind (and a note) for a captured page: a known site's own host wins over what the caller says */
+function captureKind(url: string, claimed: InterviewSourceKind | null | undefined, company: string): { kind?: InterviewSourceKind; note?: string } {
+  if (!claimed) return {};
+  const fromHost = sourceKindForUrl(url, company);
+  const kind = fromHost !== "web" ? fromHost : CAPTURE_KINDS.has(claimed) ? claimed : "web";
+  return { kind, note: "captured from the page you were viewing" };
+}
+
 function roundsFromAssisted(a: AssistedInterviewNotes): Array<Record<string, unknown>> {
   return a.rounds.map((r) => ({
     type: r.type,
@@ -366,11 +423,26 @@ function roundsFromAssisted(a: AssistedInterviewNotes): Array<Record<string, unk
  * experience you read (basis "reported": needs the URL you copied it from). The heuristic
  * extractor always runs; with a real LLM provider an extract-only pass may segment free-form
  * text better, grounded so it can't add rounds or questions the notes don't contain.
+ *
+ * The browser extension's "Capture this interview" comes through here too: the visible text of
+ * the page the user is viewing, its URL and the site kind (`sourceKind`). Only the structure is
+ * stored, never the text. `excerpt` says the text is one selected experience out of a page that
+ * holds several, so each selection keeps its own row instead of replacing the page's.
  */
 export async function addInterviewNotes(
   repo: Repository,
   tenantId: string,
-  input: { postingId?: string | null; company?: string | null; role?: string | null; text: string; url?: string | null; basis?: "user" | "reported" },
+  input: {
+    postingId?: string | null;
+    company?: string | null;
+    role?: string | null;
+    text: string;
+    url?: string | null;
+    basis?: "user" | "reported";
+    /** which site the URL is (the extension says; the URL's own host wins when it's a known site) */
+    sourceKind?: InterviewSourceKind | null;
+    excerpt?: boolean;
+  },
   llm?: LlmProvider | null,
 ): Promise<InterviewImportResult> {
   await ensureTenant(repo, tenantId);
@@ -407,7 +479,7 @@ export async function addInterviewNotes(
   for (const t of assisted?.questions ?? []) pushLoose({ text: t });
   if (!useAssisted) for (const r of assisted?.rounds ?? []) for (const t of r.questions) pushLoose({ text: t, roundType: r.type });
 
-  const sources = url ? [{ url }] : [{ kind: "user", note: "your notes" }];
+  const sources = url ? [{ url, ...captureKind(url, input.sourceKind, company) }] : [{ kind: "user", note: "your notes" }];
   const happenedAt = heuristic?.happenedAt ?? assisted?.date ?? null;
   const submission = {
     company,
@@ -429,10 +501,13 @@ export async function addInterviewNotes(
   }
 
   const normalized = normalizeResearchSubmission(submission, { tenantId, basis, scope: defaultsFrom(ctx.scope) });
-  // the same notes pasted again update the same row: key on the link, else on the text itself
+  // the same notes pasted again update the same row: key on the link, else on the text itself;
+  // a selected excerpt of a many-experience page keys on both, so selections don't overwrite each other
+  const textKey = sha256Hex(text.replace(/\s+/g, " "));
+  const sourceKey = url ? (input.excerpt ? `${url}#excerpt:${textKey.slice(0, 16)}` : url) : `text:${textKey}`;
   const keyed: NormalizedResearch = {
     ...normalized,
-    reports: normalized.reports.map((r) => ({ ...r, sourceKey: url ?? `text:${sha256Hex(text.replace(/\s+/g, " "))}` })),
+    reports: normalized.reports.map((r) => ({ ...r, sourceKey })),
   };
   if (useAssisted && assisted?.dropped.length) {
     keyed.notes = [...keyed.notes, `The AI pass suggested ${assisted.dropped.length} thing${assisted.dropped.length > 1 ? "s" : ""} not in your notes — dropped.`];
@@ -441,6 +516,96 @@ export async function addInterviewNotes(
   const ref = await refFor(repo, company, ctx);
   const sameAsPosting = !!ctx.posting && ref.companyId != null && ref.companyId === ctx.posting.companyId;
   return saveResearch(repo, tenantId, attachCompany(keyed, ref, sameAsPosting ? ctx.scope?.segment : undefined));
+}
+
+// ── a company's own hiring page (Tier 1, basis first_party) ──
+
+export interface HiringPageResult {
+  /** a process was read and stored */
+  kept: boolean;
+  /** stored as shared public data (the page is on the company's own site) vs private to the caller */
+  shared: boolean;
+  process: InterviewProcess | null;
+  /** the stored row's id (deletable by the caller only when `shared` is false) */
+  reportId: string | null;
+  scope: InterviewScope;
+  /** why nothing was kept */
+  reason?: string;
+}
+
+const HIRING_PAGE_MAX_BYTES = 3 * 1024 * 1024;
+
+/**
+ * The polite, SSRF-guarded GET every user-supplied URL goes through (private addresses, size
+ * cap, timeout, each redirect re-checked) — and a redirect onto a Tier-3 host is refused too.
+ */
+const fetchHiringPageHtml = (url: string): Promise<string> =>
+  safeFetchText(url, {
+    accept: "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+    maxBytes: HIRING_PAGE_MAX_BYTES,
+    timeoutMs: 20_000,
+    refuse: (u) => (isTier3Url(u.toString()) ? `it redirects to ${u.hostname}, a Tier-3 site JobFlow never fetches from the server` : null),
+  });
+
+/**
+ * Read a company's public "how we hire" page and store the process it describes, labelled
+ * `first_party` with the page as its source. Tier-3 hosts (AmbitionBox, Glassdoor, LinkedIn,
+ * Naukri) are refused before any request (invariant #1), and so are candidate write-up sites
+ * (those are reports: the notes path). A page on the company's own domain is public data and is
+ * stored SHARED (tenant null), like a JD-stated process; a page anywhere else rests on the
+ * caller's word and stays private to them. `fetchText` is injectable for tests.
+ */
+export async function importHiringPage(
+  repo: Repository,
+  tenantId: string,
+  input: { url: string; company?: string | null; companyId?: string | null; postingId?: string | null },
+  opts: { fetchText?: (url: string) => Promise<string>; now?: string } = {},
+): Promise<HiringPageResult> {
+  await ensureTenant(repo, tenantId);
+  const url = (input.url ?? "").trim().replace(/#.*$/, "");
+  const refusal = hiringPageRefusal(url);
+  if (refusal) throw new InterviewInputError(refusal);
+
+  const posting = input.postingId ? await postingOr404(repo, input.postingId) : null;
+  const ref = await resolveCompany(repo, posting ? { companyId: posting.companyId, company: posting.companyName } : { companyId: input.companyId, company: input.company });
+  if (!ref.companyName && !ref.companyId) throw new InterviewInputError("Name the company whose hiring page this is.");
+  const scope = companyScope(ref, {});
+
+  let html: string;
+  try {
+    html = await (opts.fetchText ?? fetchHiringPageHtml)(url);
+  } catch (e) {
+    throw new InterviewInputError(`Couldn't read ${url}: ${e instanceof Error && e.message ? e.message : "the request failed"}.`);
+  }
+  const now = opts.now ?? new Date().toISOString();
+  const process = hiringPageProcess(html, { url, companyName: ref.companyName, fetchedAt: now });
+  if (!process) {
+    return {
+      kept: false,
+      shared: false,
+      process: null,
+      reportId: null,
+      scope,
+      reason: "The page doesn't describe interview steps we can read (a \"How we hire\" / \"Interview process\" section, a numbered step list, or Recruiter call → … steps).",
+    };
+  }
+  const company = ref.companyId ? await repo.getCompany(ref.companyId).catch(() => null) : null;
+  const shared = !isTier3Url(url) && isCompanyOwnPage(url, ref.companyName, company?.careersUrl ?? null);
+  const report: InterviewReport = {
+    id: newUuid(),
+    tenantId: shared ? null : tenantId,
+    scope,
+    basis: "first_party",
+    happenedAt: null,
+    outcome: "unknown",
+    process: { rounds: process.rounds, timelineWeeks: process.timelineWeeks },
+    sources: process.sources,
+    sourceKey: `${url}#first_party`,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const saved = await repo.saveInterviewReport(report);
+  return { kept: true, shared, process: { ...process, scope }, reportId: saved.id, scope };
 }
 
 // ── question bank + deletes ──

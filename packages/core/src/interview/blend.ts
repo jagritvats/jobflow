@@ -14,7 +14,10 @@ import { INTERVIEW_PARSE_VERSION } from "./version.js";
 
 const BASE_CONFIDENCE: Partial<Record<InterviewBasis, number>> = { user: 0.6, reported: 0.45, agent: 0.4, first_party: 0.6 };
 
-/** One observed loop as a process (reportCount 1, observed when it happened). */
+/**
+ * One observed loop as a process (reportCount 1, observed when it happened). A company's own
+ * hiring page is stored as a report row too, but it is nobody's loop: reportCount 0.
+ */
 export function reportToProcess(report: InterviewReport): InterviewProcess {
   const when = report.happenedAt ?? report.sources.find((s) => s.fetchedAt)?.fetchedAt ?? (report.createdAt ? String(report.createdAt) : null);
   return {
@@ -23,7 +26,7 @@ export function reportToProcess(report: InterviewReport): InterviewProcess {
     timelineWeeks: report.process.timelineWeeks ?? null,
     basis: report.basis,
     sources: report.sources,
-    reportCount: 1,
+    reportCount: report.basis === "first_party" ? 0 : 1,
     observedFrom: when,
     observedTo: when,
     confidence: BASE_CONFIDENCE[report.basis] ?? 0.4,

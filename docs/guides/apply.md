@@ -119,4 +119,6 @@ The MV3 extension (`apps/extension`) adds a match panel to job pages you're view
 "capture" button that saves the posting to your feed. It's read-only — it never fills or
 submits. Load it unpacked from `chrome://extensions` (Developer mode → Load unpacked →
 `apps/extension`); by default it talks to `http://localhost:3000` (`jobflow serve`), and its
-options page lets you point it at another server with an API token.
+options page lets you point it at another server with an API token. On an interview-experience
+page (AmbitionBox, Glassdoor, GeeksforGeeks, LeetCode Discuss) its popup also offers
+**Capture this interview**: see [Interview research](interview-research.md#4-capture-it-from-the-page-youre-reading-browser-extension).

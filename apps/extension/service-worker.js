@@ -1,6 +1,7 @@
 // JobFlow extension service worker. Relays the content script's / popup's explicit
 // requests to YOUR JobFlow server: a score for the page you're viewing, a capture when
-// you click it, and the automation flags for the popup. No background crawling, no
+// you click it, an interview experience you capture from the popup (POST
+// /api/interview/notes — the app keeps only its structure), and the automation flags. No background crawling, no
 // scheduled scraping — that's the local agent's job (separate, flag-guarded). Read-only:
 // nothing here fills or submits a form.
 //
@@ -12,6 +13,7 @@ const ROUTES = {
   score: { method: "POST", path: "/api/score" },
   capture: { method: "POST", path: "/api/capture" },
   config: { method: "GET", path: "/api/config" },
+  interviewNote: { method: "POST", path: "/api/interview/notes" },
 };
 
 async function callServer(type, body) {
@@ -31,8 +33,14 @@ async function callServer(type, body) {
       credentials: "omit", // auth is the token, never ambient cookies
     });
     if (!r.ok) {
+      // a 400 carries the app's reason ("Add the company name", "too long") — show it
+      const reason = r.status === 400 || r.status === 404 ? (await r.json().catch(() => null))?.error : null;
       const error =
-        r.status === 401 || r.status === 403 ? "Not authorised — set an API token in the extension options." : `Server error ${r.status}`;
+        r.status === 401 || r.status === 403
+          ? "Not authorised — set an API token in the extension options."
+          : typeof reason === "string" && reason
+            ? reason.slice(0, 300)
+            : `Server error ${r.status}`;
       return { ok: false, status: r.status, error };
     }
     return { ok: true, data: await r.json() };
@@ -43,6 +51,6 @@ async function callServer(type, body) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !Object.hasOwn(ROUTES, msg.type)) return false;
-  callServer(msg.type, msg.posting).then(sendResponse);
+  callServer(msg.type, msg.body ?? msg.posting).then(sendResponse);
   return true; // async response
 });

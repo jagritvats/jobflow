@@ -126,7 +126,7 @@ builders labelled `builtin` and prose refuses.
 | `apps/web` | Next.js UI and API |
 | `apps/worker` | scheduled discover → poll → rank (Tier 1–2 only) |
 | `apps/agent` | local agent (Tier 3 + form fill) |
-| `apps/extension` | MV3 extension: match panel + capture (read-only) |
+| `apps/extension` | MV3 extension: match panel + capture, and "Capture this interview" from the popup (read-only, on click) |
 
 Design notes and the historical roadmap are in [docs/internal](internal/). Code comments cite
 sections of the original design spec as `(§N)`; [internal/VISION.md](internal/VISION.md) and

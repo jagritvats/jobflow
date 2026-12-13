@@ -419,6 +419,7 @@ pnpm jobflow interview prompt 3 | pbcopy             # a research prompt for you
 pnpm jobflow interview import reply.json             # import its JSON reply; - reads stdin; --job 3 ties it to a job
 pnpm jobflow interview note 3 --file my-loop.md      # your own loop (--text "…" instead of a file)
 pnpm jobflow interview note "Acme Pay" --text "…" --url https://… --reported   # someone else's write-up
+pnpm jobflow interview fetch https://acme.example/how-we-hire --company "Acme Pay"   # the company's own hiring page
 pnpm jobflow interview rm question <id>              # delete one of your own items (report | question)
 ```
 
@@ -426,8 +427,13 @@ The first argument is a job reference (a row number, an id or an id prefix) or, 
 one, a company name. `--role`, `--level` and `--country` narrow a company-wide outlook.
 `import` rejects anything without a source URL and prints each rejected item with its
 reason. `note` keeps the structure (rounds, lengths, short paraphrased questions), not the
-text, and uses your model when one is configured. `--json` prints the full outlook,
-including item ids for `rm`.
+text, and uses your model when one is configured. `fetch <url> --company <name>` (or
+`--job <ref>`) reads a company's public "how we hire" page and keeps the steps it lists,
+labelled as the company's own page: shared when the page is on the company's own domain,
+private to you otherwise. It refuses AmbitionBox, Glassdoor, LinkedIn and Naukri (JobFlow
+never fetches those from the server; capture them with the browser extension) and candidate
+write-up sites (add those with `note --reported`). The outlook lists your own items under
+"yours" with the ids `rm` takes; `--json` prints the full outlook, ids included (`own`).
 
 ### `jobflow apply`
 

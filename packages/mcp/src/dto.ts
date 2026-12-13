@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ResumeAdviceAction } from "@jobflow/core";
+import { CompanySegment, InterviewBasis, ROUND_LABEL, ResumeAdviceAction, basisDetail, type RoundType } from "@jobflow/core";
 import type { FeedCard } from "@jobflow/service";
 
 /**
@@ -187,50 +187,19 @@ export const HiddenOut = z.record(z.number()).describe("per reason: how many res
 // Prep information, never a ranking signal (invariant #4). Every process and question names
 // its basis in plain words, and a guess (the segment prior) always says it's a guess.
 
-const ROUND_NAME: Record<string, string> = {
-  recruiter_screen: "Recruiter screen",
-  resume_walkthrough: "Résumé walkthrough",
-  online_assessment: "Online assessment",
-  dsa: "Data structures & algorithms",
-  machine_coding: "Machine coding",
-  lld: "Low-level design",
-  system_design: "System design",
-  ai_system_design: "AI system design",
-  ai_assisted_coding: "AI-assisted coding",
-  take_home: "Take-home",
-  pair_programming: "Pair programming",
-  domain_deep_dive: "Domain deep dive",
-  project_deep_dive: "Project deep dive",
-  behavioral: "Behavioural",
-  hiring_manager: "Hiring manager",
-  founder_cto: "Founder / CTO",
-  bar_raiser: "Bar raiser",
-  hr_offer: "HR / offer",
-  presentation: "Presentation",
-  reference_check: "Reference check",
-  other: "Other",
-};
-export const roundName = (t: string): string => ROUND_NAME[t] ?? t.replace(/_/g, " ");
+/** round names in core's words, so the agent, the CLI and the web say the same thing */
+export const roundName = (t: string): string => ROUND_LABEL[t as RoundType] ?? t.replace(/_/g, " ");
 
 const BASIS_DESC =
   "where it comes from: stated (the job description lists the steps) | user (the user's own loop) | reported (other candidates' reports) | agent (researched by an AI agent, every claim sourced) | first_party (the company's own hiring page) | guess (the typical loop for this kind of company — NOT company data; say so)";
 
-/** "stated in the JD", "GUESS — typical for product startups, not company data" */
+/** core's basis words; a guess leads with GUESS so an agent can't miss it ("GUESS: typical for product startups — a guess, not company data") */
 export function basisLabel(basis: string, reportCount = 0, segment?: string | null): string {
-  switch (basis) {
-    case "stated":
-      return "stated in the job description";
-    case "user":
-      return "the user's own loop";
-    case "reported":
-      return `reported by ${reportCount || "some"} candidate${reportCount === 1 ? "" : "s"}`;
-    case "agent":
-      return "researched by an AI agent (sourced)";
-    case "first_party":
-      return "the company's own hiring page";
-    default:
-      return `GUESS — typical for ${segment && segment !== "unknown" ? segment.replace(/_/g, " ") : "this kind of company"}, not company data`;
-  }
+  const parsed = InterviewBasis.safeParse(basis);
+  if (!parsed.success) return basis;
+  const seg = CompanySegment.safeParse(segment);
+  const text = basisDetail(parsed.data, { reportCount, segment: seg.success ? seg.data : null });
+  return parsed.data === "guess" ? `GUESS: ${text}` : text;
 }
 
 export const InterviewSourceOut = z.object({

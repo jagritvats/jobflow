@@ -10,3 +10,4 @@ export * from "./blend.js";
 export * from "./submission.js";
 export * from "./describe.js";
 export * from "./prompt.js";
+export * from "./hiringPage.js";

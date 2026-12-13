@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useState } from "react";
-import type { InterviewOutlook, InterviewProcess, InterviewQuestion, InterviewRound, InterviewSource } from "@jobflow/core";
+import { BASIS_LABEL, type InterviewOutlook, type InterviewOwnQuestion, type InterviewOwnReport, type InterviewProcess, type InterviewQuestion, type InterviewRound, type InterviewSource } from "@jobflow/core";
 import { docUrl } from "@/lib/docs";
 import { basisBadge, difficultyText, freshText, roundLabel, roundShort, sourceName, topicLabel } from "@/lib/interviewText";
 import { Badge, Button, Skeleton } from "./ui";
@@ -88,10 +88,12 @@ export function InterviewPanel({
     void load();
   }, [load]);
 
-  async function removeQuestion(q: InterviewQuestion) {
-    const r = await fetch(`/api/interview/question/${q.id}`, { method: "DELETE" });
+  /** delete one of the caller's own items (the route only ever touches the caller's rows) */
+  async function removeItem(kind: "report" | "question", id: string) {
+    const r = await fetch(`/api/interview/${kind}/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (r.ok) await load();
   }
+  const removeQuestion = (q: InterviewQuestion) => removeItem("question", q.id);
 
   const best = outlook?.best ?? null;
   const badge = best ? basisBadge(best.basis, { reportCount: best.reportCount, segment: best.scope.segment }) : null;
@@ -175,6 +177,8 @@ export function InterviewPanel({
               </ul>
             </div>
           )}
+
+          <YourItems own={outlook.own} onDelete={removeItem} />
 
           <ResearchMore postingId={postingId} companyId={companyId} companyName={companyName} query={query} onChanged={load} />
           <p className="hint iv__foot">Prep information only. It never changes a job's score or hides a job.</p>
@@ -335,6 +339,79 @@ function QuestionItem({ q, onRemove }: { q: InterviewQuestion; onRemove?: () => 
   );
 }
 
+/**
+ * "Your notes & research": the caller's own reports and questions (pasted notes, extension
+ * captures, agent research), each with a delete button. Shared rows (JD-stated, a company's own
+ * page) never appear here — they aren't the user's to delete.
+ */
+function YourItems({
+  own,
+  onDelete,
+}: {
+  own: InterviewOutlook["own"] | undefined;
+  onDelete: (kind: "report" | "question", id: string) => Promise<void>;
+}) {
+  const reports = own?.reports ?? [];
+  const questions = own?.questions ?? [];
+  const [busy, setBusy] = useState<string | null>(null);
+  if (!reports.length && !questions.length) return null;
+  const del = async (kind: "report" | "question", id: string) => {
+    setBusy(id);
+    try {
+      await onDelete(kind, id);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <details className="iv-alt iv-own">
+      <summary>
+        Your notes &amp; research ({plural(reports.length, "report")}, {plural(questions.length, "question")})
+      </summary>
+      <ul className="iv-alt__list">
+        {reports.map((r) => (
+          <OwnReportItem key={r.id} r={r} busy={busy === r.id} onDelete={() => void del("report", r.id)} />
+        ))}
+        {questions.map((q) => (
+          <OwnQuestionItem key={q.id} q={q} busy={busy === q.id} onDelete={() => void del("question", q.id)} />
+        ))}
+      </ul>
+      <p className="hint">Private to you. Deleting one removes it from this outlook; nothing else changes.</p>
+    </details>
+  );
+}
+
+function OwnReportItem({ r, busy, onDelete }: { r: InterviewOwnReport; busy: boolean; onDelete: () => void }) {
+  const b = basisBadge(r.basis, {});
+  const when = r.happenedAt ? String(r.happenedAt).slice(0, 7) : r.updatedAt ? `added ${String(r.updatedAt).slice(0, 10)}` : null;
+  return (
+    <li>
+      <Badge tone={b.tone} estimate={b.estimate} title={BASIS_LABEL[r.basis]}>
+        {b.text}
+      </Badge>{" "}
+      <span className="iv-alt__seq">
+        {r.rounds.length ? r.rounds.map(roundShort).join(" → ") : "no rounds"}
+        {when && <> · {when}</>}
+      </span>
+      <Sources sources={r.sources} compact />{" "}
+      <Button size="sm" variant="ghost" icon="x" onClick={onDelete} disabled={busy} aria-label={`Delete this ${b.text.toLowerCase()} report`}>
+        {busy ? "deleting…" : "delete"}
+      </Button>
+    </li>
+  );
+}
+
+function OwnQuestionItem({ q, busy, onDelete }: { q: InterviewOwnQuestion; busy: boolean; onDelete: () => void }) {
+  return (
+    <li>
+      <span className="iv-alt__seq">{roundLabel(q.roundType)}:</span> {q.text}{" "}
+      <Button size="sm" variant="ghost" icon="x" onClick={onDelete} disabled={busy} aria-label={`Delete the question “${q.text.slice(0, 60)}”`}>
+        {busy ? "deleting…" : "delete"}
+      </Button>
+    </li>
+  );
+}
+
 function ResearchMore({
   postingId,
   companyId,
@@ -357,7 +434,10 @@ function ResearchMore({
   const [notes, setNotes] = useState("");
   const [url, setUrl] = useState("");
   const [whose, setWhose] = useState<"user" | "reported">("user");
-  const [busy, setBusy] = useState<"import" | "notes" | null>(null);
+  const pageId = useId();
+  const [pageUrl, setPageUrl] = useState("");
+  const [pageResult, setPageResult] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"import" | "notes" | "page" | null>(null);
   const [result, setResult] = useState<{ what: "import" | "notes"; data: ImportResult } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const scope = postingId ? { postingId } : { companyId, company: companyName };
@@ -420,6 +500,38 @@ function ResearchMore({
     if (ok) {
       setNotes("");
       setUrl("");
+    }
+  }
+
+  /** the company's own "how we hire" page: fetched by the server (never a Tier-3 site), labelled first_party */
+  async function importPage() {
+    setBusy("page");
+    setFailure(null);
+    setPageResult(null);
+    try {
+      const r = await fetch("/api/interview/hiring-page", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: pageUrl.trim(), ...(postingId ? { postingId } : { companyId, company: companyName }) }),
+      });
+      const data = (await r.json().catch(() => ({}))) as { error?: string; kept?: boolean; shared?: boolean; reason?: string; process?: { totalRounds?: number } | null };
+      if (!r.ok) {
+        setFailure(data.error ?? "Couldn't import that page.");
+        return;
+      }
+      if (!data.kept) {
+        setPageResult(data.reason ?? "The page doesn't describe interview steps we can read.");
+        return;
+      }
+      setPageResult(
+        `Kept ${plural(data.process?.totalRounds ?? 0, "round")}, labelled “${BASIS_LABEL.first_party}”. ${data.shared ? "Shared: it's on the company's own site." : "Private to you: the page isn't on the company's own domain."}`,
+      );
+      setPageUrl("");
+      await onChanged();
+    } catch (e) {
+      setFailure((e as Error).message || "Couldn't import that page.");
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -509,7 +621,33 @@ function ResearchMore({
           <Button size="sm" onClick={() => void addNotes()} disabled={busy !== null || notes.trim().length < 20}>
             {busy === "notes" ? "reading…" : "Add"}
           </Button>
+          <p className="hint">
+            Reading AmbitionBox, Glassdoor, GeeksforGeeks or LeetCode? The browser extension&apos;s <b>Capture this interview</b> does
+            this from the page you&apos;re on.
+          </p>
         </div>
+
+        {companyId && !postingId && (
+          <div className="ux-option">
+            <b>4. The company&apos;s own hiring page</b>
+            <label htmlFor={pageId} className="hint">
+              A public &ldquo;how we hire&rdquo; page on {companyName ?? "the company"}&apos;s site. JobFlow reads the steps it lists and labels
+              them as the company&apos;s own description. Not for AmbitionBox, Glassdoor, LinkedIn or Naukri.
+            </label>
+            <input
+              id={pageId}
+              className="input"
+              type="url"
+              value={pageUrl}
+              onChange={(e) => setPageUrl(e.target.value)}
+              placeholder="https://…/how-we-hire"
+              disabled={busy !== null}
+            />
+            <Button size="sm" onClick={() => void importPage()} disabled={busy !== null || !/^https?:\/\/\S+$/i.test(pageUrl.trim())}>
+              {busy === "page" ? "reading…" : "Read the page"}
+            </Button>
+          </div>
+        )}
       </div>
 
       <div aria-live="polite">
@@ -519,8 +657,12 @@ function ResearchMore({
           </p>
         )}
         {result && <ImportSummary result={result.data} what={result.what} onUndo={undo} />}
+        {pageResult && <p className="iv-result">{pageResult}</p>}
       </div>
-      <p className="hint">Everything you add here is private to you. Processes stated in a job description are shared.</p>
+      <p className="hint">
+        Everything you add here is private to you. Processes stated in a job description, and a company&apos;s hiring page on its
+        own site, are shared.
+      </p>
     </details>
   );
 }

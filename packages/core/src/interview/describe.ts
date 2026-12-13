@@ -1,4 +1,5 @@
-import type { InterviewBasis, InterviewProcess, RoundType } from "./schema.js";
+import { SEGMENT_LABEL } from "./prior.js";
+import type { CompanySegment, InterviewBasis, InterviewProcess, RoundType } from "./schema.js";
 
 /**
  * Words every surface uses for rounds and provenance, so the web panel, the CLI and the MCP
@@ -62,6 +63,20 @@ export const BASIS_LABEL: Record<InterviewBasis, string> = {
   first_party: "from the company's hiring page",
   guess: "typical for this kind of company — a guess",
 };
+
+/**
+ * `BASIS_LABEL` with its detail, for text surfaces (CLI, MCP): "reported by 3 candidates",
+ * "typical for product startups — a guess, not company data". A guess always says so.
+ */
+export function basisDetail(basis: InterviewBasis, opts: { reportCount?: number; segment?: CompanySegment | null } = {}): string {
+  const n = opts.reportCount ?? 0;
+  if (basis === "reported" && n > 0) return `reported by ${n} candidate${n === 1 ? "" : "s"}`;
+  if (basis === "guess") {
+    const seg = opts.segment && opts.segment !== "unknown" ? `typical for ${SEGMENT_LABEL[opts.segment]} — a guess` : BASIS_LABEL.guess;
+    return `${seg}, not company data`;
+  }
+  return BASIS_LABEL[basis];
+}
 
 /** the card chip's data: cheap, serializable, never a score input (invariant #4) */
 export interface InterviewChip {

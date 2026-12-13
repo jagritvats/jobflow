@@ -1,11 +1,25 @@
 import type { Command } from "commander";
-import { LevelBand, RoleArchetype, type InterviewOutlook, type InterviewProcess, type InterviewRound, type InterviewSource, type Posting } from "@jobflow/core";
+import {
+  BASIS_LABEL,
+  LevelBand,
+  ROUND_LABEL,
+  ROUND_SHORT,
+  RoleArchetype,
+  basisDetail,
+  type InterviewOutlook,
+  type InterviewProcess,
+  type InterviewRound,
+  type InterviewSource,
+  type Posting,
+  type RoundType,
+} from "@jobflow/core";
 import { isOfflineProvider } from "@jobflow/llm";
 import {
   addInterviewNotes,
   deleteInterviewItem,
   getCompanyInterviewOutlook,
   getInterviewOutlook,
+  importHiringPage,
   importInterviewResearch,
   interviewResearchPromptFor,
   tenantProvider,
@@ -25,47 +39,11 @@ import { countryCode, levelBand, readUserFile } from "./shared.js";
  * a filter (invariant #4). The logic lives in @jobflow/service; this only renders.
  */
 
-const ROUND: Record<string, string> = {
-  recruiter_screen: "Recruiter screen",
-  resume_walkthrough: "Résumé walkthrough",
-  online_assessment: "Online assessment",
-  dsa: "DSA",
-  machine_coding: "Machine coding",
-  lld: "Low-level design",
-  system_design: "System design",
-  ai_system_design: "AI system design",
-  ai_assisted_coding: "AI-assisted coding",
-  take_home: "Take-home",
-  pair_programming: "Pair programming",
-  domain_deep_dive: "Domain deep dive",
-  project_deep_dive: "Project deep dive",
-  behavioral: "Behavioural",
-  hiring_manager: "Hiring manager",
-  founder_cto: "Founder / CTO",
-  bar_raiser: "Bar raiser",
-  hr_offer: "HR / offer",
-  presentation: "Presentation",
-  reference_check: "Reference check",
-  other: "Other",
-};
-const roundName = (t: string) => ROUND[t] ?? t.replace(/_/g, " ");
+const roundName = (t: string) => ROUND_LABEL[t as RoundType] ?? t.replace(/_/g, " ");
 
-function basisText(p: Pick<InterviewProcess, "basis" | "reportCount" | "scope">): string {
-  switch (p.basis) {
-    case "stated":
-      return "stated in the JD";
-    case "user":
-      return "your own loop";
-    case "reported":
-      return `reported by ${p.reportCount || "some"} candidate${p.reportCount === 1 ? "" : "s"}`;
-    case "agent":
-      return "researched by your agent (sourced)";
-    case "first_party":
-      return "the company's own page";
-    default:
-      return `GUESS: typical for ${p.scope.segment && p.scope.segment !== "unknown" ? p.scope.segment.replace(/_/g, " ") : "this kind of company"}, not company data`;
-  }
-}
+/** the basis in core's words — a guess always says it's one (and isn't company data) */
+const basisText = (p: Pick<InterviewProcess, "basis" | "reportCount" | "scope">): string =>
+  basisDetail(p.basis, { reportCount: p.reportCount, segment: p.scope.segment });
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -154,6 +132,9 @@ Examples:
   jobflow interview prompt 3 | pbcopy           a research prompt for your AI agent
   jobflow interview import reply.json           import its JSON reply (- reads stdin)
   jobflow interview note 3 --file my-loop.md    add your own loop (or --reported for a write-up)
+  jobflow interview fetch https://acme.example/how-we-hire --company "Acme Pay"
+                                                read a company's own hiring page
+  jobflow interview rm report <id>              delete one of yours (ids are listed under "yours")
 
 Never affects a score or hides a job. Docs: docs/guides/interview-research.md`,
     );
@@ -249,11 +230,40 @@ Never affects a score or hides a job. Docs: docs/guides/interview-research.md`,
     ctx.out.emit(result, () => printImport(ctx, result, o.reported ? "labelled “reported”, private to you" : "labelled “your loop”, private to you"));
   });
 
+  iv.command("fetch")
+    .description("read a company's public \"how we hire\" page and store the process it describes (labelled: the company's own page)")
+    .argument("<url>", "the page's link (never AmbitionBox / Glassdoor / LinkedIn / Naukri: capture those in your browser)")
+    .option("--company <name>", "whose page it is")
+    .option("--job <ref>", "or: the company of this job")
+    .action(async (url: string, o: { company?: string; job?: string }) => {
+      if (!/^https?:\/\/\S+$/i.test(url.trim())) throw usage(`Give the page as a full link (https://…), got "${url}"`);
+      if (!o.company?.trim() && !o.job) throw usage("Say whose page it is: --company <name> (or --job <ref>).");
+      const posting = o.job ? (await resolvePosting(ctx, o.job)).posting : null;
+      const spin = ctx.out.spinner("Reading the page");
+      const result = await importHiringPage(await ctx.repo(), ctx.tenantId, {
+        url: url.trim(),
+        ...(posting ? { postingId: posting.id } : { company: o.company!.trim() }),
+      }).finally(() => spin.stop());
+      ctx.out.emit(result, () => {
+        if (!result.kept || !result.process) {
+          ctx.out.line(ctx.out.yellow(`Nothing was kept. ${result.reason ?? ""}`.trim()));
+          ctx.out.hint("If the steps are there but written loosely, paste them instead: jobflow interview note <company> --text \"…\"");
+          return;
+        }
+        const p = result.process;
+        ctx.out.ok(
+          `Kept ${p.totalRounds} rounds for ${result.scope.companyName ?? "the company"} — ${BASIS_LABEL.first_party}, ${result.shared ? "shared (it's on the company's own site)" : "private to you (the page isn't on the company's own domain)"}`,
+        );
+        p.rounds.forEach((r, i) => roundLine(ctx, r, i).forEach((l) => ctx.out.line(l)));
+        if (p.timelineWeeks) ctx.out.line(ctx.out.dim(`  ~${p.timelineWeeks} weeks from first call to offer`));
+      });
+    });
+
   iv.command("rm")
     .alias("remove")
     .description("delete one of your own interview items")
     .argument("<kind>", "report | question")
-    .argument("<id>", "its full id (shown by --json)")
+    .argument("<id>", "its full id (listed under \"yours\" in `jobflow interview <job|company>`)")
     .action(async (kind: string, id: string) => {
       const k = kind.trim().toLowerCase();
       if (k !== "report" && k !== "question") throw usage(`kind must be report or question (got "${kind}")`);
@@ -339,6 +349,20 @@ function printOutlook(ctx: Ctx, o: InterviewOutlook, target: Target, words: stri
     out.line();
     out.line(out.dim("still unknown:"));
     for (const g of o.gaps) out.line(`  · ${g}`);
+  }
+
+  // the caller's own items, with the ids `jobflow interview rm` takes
+  const own = o.own ?? { reports: [], questions: [] };
+  if (own.reports.length || own.questions.length) {
+    out.line();
+    out.line(out.dim(`yours (private; delete with: jobflow interview rm report|question <id>):`));
+    for (const r of own.reports.slice(0, 20)) {
+      const seq = r.rounds.map((t) => ROUND_SHORT[t] ?? t).join(" → ");
+      const src = r.sources.find((x) => x.url)?.url ?? r.sources[0]?.note ?? "";
+      out.line(`  · report ${out.dim(r.id)} ${BASIS_LABEL[r.basis]}${seq ? ` · ${seq}` : ""}${r.happenedAt ? ` · ${r.happenedAt}` : ""}${src ? out.dim(` · ${src}`) : ""}`);
+    }
+    for (const q of own.questions.slice(0, 20)) out.line(`  · question ${out.dim(q.id)} ${q.text.length > 80 ? `${q.text.slice(0, 79)}…` : q.text}`);
+    if (own.reports.length > 20 || own.questions.length > 20) out.line(out.dim("  … more with --json"));
   }
   const ref = words.join(" ");
   const arg = /\s/.test(ref) ? `"${ref}"` : ref;

@@ -211,6 +211,11 @@ export interface SafeFetchOptions {
   timeoutMs?: number;
   accept?: string;
   maxRedirects?: number;
+  /**
+   * Checked on the URL and on every redirect hop; return a reason to refuse it (thrown as
+   * UnsafeUrlError). E.g. the hiring-page import refuses Tier-3 hosts even behind a redirect.
+   */
+  refuse?: (url: URL) => string | null;
 }
 
 export const DEFAULT_MAX_FEED_BYTES = 2 * 1024 * 1024;
@@ -226,6 +231,8 @@ export async function safeFetchText(input: string, opts: SafeFetchOptions = {}):
   let current = input;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const url = await safeUrl(current);
+    const refused = opts.refuse?.(url);
+    if (refused) throw new UnsafeUrlError(refused);
     const res = await getOnce(url, { maxBytes, timeoutMs: opts.timeoutMs ?? 20_000, accept: opts.accept });
     if (res.redirect) {
       current = new URL(res.redirect, url).toString();
