@@ -8,6 +8,7 @@ import {
   refreshSalaryBenchmarks,
   type EstimateStats,
 } from "./salary.js";
+import { activePostingSummaries } from "./corpus.js";
 
 /**
  * Tier-1 enrichment (§11.4). The NETWORK half is GATED ON MATCH SCORE — rate-limited
@@ -47,7 +48,8 @@ export async function enrichTopMatches(
   // Fetch market-wide benchmarks FIRST (few requests, prices the entire corpus) before
   // per-company ladders so we never hit upstream rate limits before market pages populate.
   // the active corpus, read once for this run (benchmarks, top employers, calibration, estimates)
-  const active = await repo.listActivePostings();
+  // — as summaries: none of those read the JD or the embedding
+  const active = await activePostingSummaries(repo);
   const bench = await refreshSalaryBenchmarks(repo, { postings: matches.map((m) => m.posting), active });
   // the pay markets each top company is hiring in (among its top matches + active postings)
   const marketsByCompany = new Map<string, Set<string>>();

@@ -96,7 +96,7 @@ export async function demo(): Promise<void> {
   });
   hr();
   log(`\nRegistry now holds ${(await repo.listCompanies()).length} companies, ` +
-      `${(await repo.listActivePostings()).length} active postings.\n`);
+      `${await repo.countActivePostings()} active postings.\n`);
 
   // ── 6. recommendations: LLM re-rank narrative on the top match ──
   const top = matches[0];

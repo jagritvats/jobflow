@@ -84,6 +84,15 @@ All notable changes to JobFlow are documented here. The format follows
 - **Lighter reads**: counts use count queries, and match lists no longer carry embeddings.
   A sync's pay-estimate step reads the posting table once instead of up to five times, and
   id lookups and rechecks no longer load every posting.
+- **Much less memory on large corpora**: syncs, ranking, pay estimates and the browse feed
+  no longer load every posting with its description and embedding (about 280 MB at 18k
+  postings, several times per sync). Passes that need the whole corpus hold a light summary
+  of each posting. The rest read postings in batches (`iterateActivePostings`), and dedup
+  fetches embeddings only for the few postings it compares. Results are unchanged.
+- **`jobflow serve` runs the production server**: it builds the web app once, then runs
+  `next start`. `--dev` keeps the old dev server, and `--rebuild` rebuilds after an update.
+  The server's heap is capped (2048 MB by default; `--max-heap` or `JOBFLOW_MAX_HEAP_MB`,
+  `0` for none).
 - **Interview round names** come from one place (`ROUND_LABEL` / `ROUND_SHORT` /
   `BASIS_LABEL` in `@jobflow/core`), so the web, the CLI and MCP say the same thing: e.g. "DSA
   / coding" and "HLD" on cards everywhere. A company's hiring page no longer counts as a

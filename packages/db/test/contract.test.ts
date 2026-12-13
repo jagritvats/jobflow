@@ -631,6 +631,56 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(await repo.findPostingIdsByPrefix(p.id)).toEqual([]);
   });
 
+  it("iterateActivePostings pages the active corpus by id — full rows or summaries — and survives writes mid-pass", async () => {
+    const co = await repo.upsertCompany({ name: "Pager Co", nameNorm: `pager-${randomUUID()}` });
+    const made: Array<Awaited<ReturnType<Repository["upsertPosting"]>>> = [];
+    for (let i = 0; i < 7; i++) {
+      made.push(await repo.upsertPosting(postingFor(co.id, { jdText: `jd ${i}`, jdEmbedding: i % 2 ? [0.25, 0.5, i] : null })));
+    }
+    await repo.retirePostings([made[3]!.id]);
+    const expected = (await repo.listActivePostings()).map((p) => p.id).sort();
+
+    const full = [];
+    let batches = 0;
+    for await (const batch of repo.iterateActivePostings({ batchSize: 3 })) {
+      expect(batch.length).toBeGreaterThan(0);
+      expect(batch.length).toBeLessThanOrEqual(3);
+      batches++;
+      // rewriting a row already yielded must not skip or repeat any
+      await repo.updatePostingSalary(batch[0]!.id, { min: 1000, max: 2000, currency: "USD", source: "jd_direct", confidence: "high" });
+      full.push(...batch);
+    }
+    expect(batches).toBe(Math.ceil(expected.length / 3));
+    expect(full.map((p) => p.id)).toEqual(expected); // ascending id, every active row once
+    expect(full.map((p) => p.id)).not.toContain(made[3]!.id);
+    const one = full.find((p) => p.id === made[1]!.id)!;
+    expect(one.jdText).toBe("jd 1");
+    expect(one.jdEmbedding).toEqual([0.25, 0.5, 1]);
+
+    const sums = [];
+    for await (const batch of repo.iterateActivePostings({ batchSize: 4, fields: "summary" })) sums.push(...batch);
+    expect(sums.map((s) => s.id)).toEqual(expected);
+    const s1 = sums.find((s) => s.id === made[1]!.id)!;
+    expect("jdText" in s1).toBe(false);
+    expect("jdEmbedding" in s1).toBe(false);
+    expect(s1.jdEmbeddingDims).toBe(3);
+    expect(sums.find((s) => s.id === made[0]!.id)!.jdEmbeddingDims ?? null).toBeNull();
+    // everything else is the full row's
+    const { jdText: _t, jdEmbedding: _e, ...rest } = (await repo.getPosting(made[1]!.id))!;
+    const { jdEmbeddingDims: _d, ...sumRest } = s1;
+    expect(plain(sumRest)).toEqual(plain(rest));
+  });
+
+  it("getPostingEmbeddings returns stored vectors for the ids asked, skipping unembedded and unknown ones", async () => {
+    const co = await repo.upsertCompany({ name: "Vector Co", nameNorm: `vector-${randomUUID()}` });
+    const a = await repo.upsertPosting(postingFor(co.id, { jdEmbedding: [0.5, -0.25] }));
+    const b = await repo.upsertPosting(postingFor(co.id, { jdEmbedding: null }));
+    const got = await repo.getPostingEmbeddings([a.id, b.id, randomUUID()]);
+    expect([...got.keys()]).toEqual([a.id]);
+    expect(got.get(a.id)).toEqual([0.5, -0.25]);
+    expect((await repo.getPostingEmbeddings([])).size).toBe(0);
+  });
+
   it("config round-trips the discovery preset, disabled preset feeds and the LLM key", async () => {
     const [t1, t2] = [await newTenant(), await newTenant()];
     await repo.saveConfig(configFor(t1, { discoveryPreset: "eu-uk", discoveryPresets: ["eu-uk", "global-remote"], presetFeedsDisabled: ["telegram", "hn"] }));

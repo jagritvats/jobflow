@@ -393,12 +393,20 @@ export async function rerankOnly(repo: Repository, tenantId: string): Promise<Fe
 
 /** freshest × most trustworthy active postings — the pre-onboarding browse feed. */
 async function browsePostings(repo: Repository, limit: number): Promise<Posting[]> {
-  const all = await repo.listActivePostings();
   const key = (p: Posting) => scoreSourceTrust(p).score / (1 + postingAgeDays(p) / 14);
-  return all
-    .filter((p) => p.status === "active" && !p.canonicalId)
-    .sort((a, b) => key(b) - key(a))
-    .slice(0, limit);
+  // streamed (trust reads the JD, so full rows), holding only the best `limit` plus a slack
+  // between cuts — never the whole corpus. Ties keep id order: a stable sort over the stream.
+  let best: Array<{ p: Posting; k: number }> = [];
+  const cut = () => {
+    best.sort((a, b) => b.k - a.k || (a.p.id < b.p.id ? -1 : a.p.id > b.p.id ? 1 : 0));
+    best = best.slice(0, limit);
+  };
+  for await (const batch of repo.iterateActivePostings()) {
+    for (const p of batch) if (p.status === "active" && !p.canonicalId) best.push({ p, k: key(p) });
+    if (best.length > limit * 2 + 500) cut();
+  }
+  cut();
+  return best.map((b) => b.p);
 }
 
 async function shapeBrowse(repo: Repository, tenantId: string, postings: Posting[], sibs?: SiblingsById): Promise<FeedData> {

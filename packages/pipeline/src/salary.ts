@@ -1,4 +1,4 @@
-import type { Company, CompanyCompBenchmark, Posting, SalaryEstimate } from "@jobflow/core";
+import type { Company, CompanyCompBenchmark, Posting, PostingSummary, SalaryEstimate } from "@jobflow/core";
 import {
   LevelBandOrder,
   MARKET_CURRENCY,
@@ -37,6 +37,7 @@ import {
   type LevelsRoleSlug,
 } from "@jobflow/adapters";
 import type { Repository, SalaryCacheEntry } from "@jobflow/db";
+import { activePostingSummaries } from "./corpus.js";
 
 /**
  * Salary estimation, pipeline side (§11.4). The math is pure (`core/salary`); this file
@@ -86,7 +87,7 @@ export interface EstimateStats {
 
 /** Prices one posting against the corpus's current evidence. */
 export type SalaryEstimator = (
-  posting: Posting,
+  posting: PostingSummary,
   opts?: {
     /**
      * drop the employer's own posted ranges and benchmarks — prices the posting as if its
@@ -105,14 +106,15 @@ export async function loadSalaryEstimator(
   repo: Repository,
   opts: {
     now?: Date;
-    postings?: Posting[];
+    /** the active corpus (summaries suffice: pay never reads the JD or the embedding) */
+    postings?: PostingSummary[];
     /** apply the cached per-market confidence calibration (default true; the backtest that
      *  derives it runs uncalibrated) */
     calibrated?: boolean;
   } = {},
 ): Promise<SalaryEstimator> {
   const now = opts.now ?? new Date();
-  const active = opts.postings ?? (await repo.listActivePostings());
+  const active = opts.postings ?? (await activePostingSummaries(repo));
   const companies = new Map((await repo.listCompanies()).map((c) => [c.id, c]));
   const tierOf = (companyId: string) => {
     const co = companies.get(companyId);
@@ -136,10 +138,11 @@ export async function loadSalaryEstimator(
 export async function estimatePostingSalaries(
   repo: Repository,
   /** `postings`: the active corpus when the caller already loaded it (one load per sync phase) */
-  opts: { now?: Date; postings?: Posting[] } = {},
+  opts: { now?: Date; postings?: PostingSummary[] } = {},
 ): Promise<EstimateStats> {
   const stats: EstimateStats = { considered: 0, estimated: 0, cleared: 0, unchanged: 0, noEvidence: 0, noMarket: 0 };
-  const active = opts.postings ?? (await repo.listActivePostings());
+  // the whole corpus is the comparables pool, so it's held at once — as summaries, not postings
+  const active = opts.postings ?? (await activePostingSummaries(repo));
   const estimate = await loadSalaryEstimator(repo, { now: opts.now, postings: active });
 
   const updates: Array<{ id: string; estimate: SalaryEstimate | null }> = [];
@@ -426,13 +429,13 @@ export async function refreshSalaryBenchmarks(
   repo: Repository,
   opts: {
     /** the top matches Adzuna is spent on (its free tier is the scarce resource) */
-    postings?: Posting[];
+    postings?: PostingSummary[];
     /** the active corpus when the caller already loaded it (one load per sync phase) */
-    active?: Posting[];
+    active?: PostingSummary[];
   } = {},
 ): Promise<BenchmarkStats> {
   const stats: BenchmarkStats = { levelsFetched: 0, adzunaFetched: 0, adzunaEnabled: hasAdzunaKeys() };
-  const active = opts.active ?? (await repo.listActivePostings());
+  const active = opts.active ?? (await activePostingSummaries(repo));
   const targets = active.filter((p) => !hasStatedSalary(p)).map((p) => estimateTargetOf(p)).filter((t): t is EstimateTarget => !!t && ENG.has(t.archetype));
 
   const markets = new Set(targets.map((t) => t.market).filter((m) => LEVELS_MARKET_SLUG[m]));
@@ -512,21 +515,24 @@ export interface ReparseStats {
  */
 export async function reparseStatedSalaries(repo: Repository): Promise<ReparseStats> {
   const stats: ReparseStats = { scanned: 0, changed: 0, removed: 0, capped: 0 };
-  for (const p of await repo.listActivePostings()) {
-    stats.scanned++;
-    const cur = p.salary;
-    const had = hasStatedSalary(p); // read before the write: a repo may hand back live objects
-    let next = parseStatedSalary(p.salaryRaw ?? null, p.jdText, p.location);
-    if (next.source === "none" && had && p.salaryRaw == null && SALARY_FIELD_SOURCES.has(p.source)) {
-      if (cur.confidence === "medium" || cur.confidence === "low") continue; // already capped
-      next = { ...cur, confidence: "medium" };
-      stats.capped++;
+  // per posting and reads the JD: streamed a batch at a time (rewriting a yielded row is safe)
+  for await (const batch of repo.iterateActivePostings()) {
+    for (const p of batch) {
+      stats.scanned++;
+      const cur = p.salary;
+      const had = hasStatedSalary(p); // read before the write: a repo may hand back live objects
+      let next = parseStatedSalary(p.salaryRaw ?? null, p.jdText, p.location);
+      if (next.source === "none" && had && p.salaryRaw == null && SALARY_FIELD_SOURCES.has(p.source)) {
+        if (cur.confidence === "medium" || cur.confidence === "low") continue; // already capped
+        next = { ...cur, confidence: "medium" };
+        stats.capped++;
+      }
+      const same = (next.source === "none" && !had) || sameBand(next, cur);
+      if (same) continue;
+      await repo.updatePostingSalary(p.id, next);
+      stats.changed++;
+      if (next.source === "none" && had) stats.removed++;
     }
-    const same = (next.source === "none" && !had) || sameBand(next, cur);
-    if (same) continue;
-    await repo.updatePostingSalary(p.id, next);
-    stats.changed++;
-    if (next.source === "none" && had) stats.removed++;
   }
   return stats;
 }
@@ -597,10 +603,10 @@ export async function backtestSalaryEstimates(
     withoutEmployerEvidence?: boolean;
     calibrated?: boolean;
     /** the active corpus when the caller already loaded it */
-    postings?: Posting[];
+    postings?: PostingSummary[];
   } = {},
 ): Promise<BacktestReport> {
-  const active = opts.postings ?? (await repo.listActivePostings());
+  const active = opts.postings ?? (await activePostingSummaries(repo));
   const calibrated = opts.calibrated ?? true;
   const estimate = await loadSalaryEstimator(repo, { postings: active, calibrated });
   const rows: Array<{ conf: number; market: string; family: BacktestRow["family"]; inBand: boolean; overlap: boolean; err: number }> = [];
@@ -659,7 +665,7 @@ const CAL_TTL_DAYS = 7;
  */
 export async function calibrateSalaryConfidence(
   repo: Repository,
-  opts: { postings?: Posting[] } = {},
+  opts: { postings?: PostingSummary[] } = {},
 ): Promise<Map<string, MarketCalibration>> {
   const bt = await backtestSalaryEstimates(repo, { withoutEmployerEvidence: true, calibrated: false, postings: opts.postings });
   const cal = calibrateSalaryScores(bt.rows);
@@ -679,7 +685,7 @@ export async function calibrateSalaryConfidence(
 }
 
 /** Recalibrate when last week's calibration has expired (cheap, offline). */
-export async function ensureSalaryCalibration(repo: Repository, opts: { postings?: Posting[] } = {}): Promise<boolean> {
+export async function ensureSalaryCalibration(repo: Repository, opts: { postings?: PostingSummary[] } = {}): Promise<boolean> {
   if (await repo.getSalaryCache(CAL_STAMP)) return false;
   await calibrateSalaryConfidence(repo, opts);
   return true;

@@ -25,6 +25,7 @@ import type {
   JobStatus,
   Match,
   Posting,
+  PostingSummary,
   Profile,
   Resume,
   SalaryBand,
@@ -37,6 +38,7 @@ import type {
   EnqueueJob,
   InterviewQuestionFilter,
   InterviewReportFilter,
+  IterateActivePostingsOptions,
   NewPosting,
   PostingNormalizedPatch,
   PurgeOptions,
@@ -44,7 +46,7 @@ import type {
   SalaryCacheEntry,
   UpsertCompany,
 } from "./repository.js";
-import { SYNC_RUNS_KEPT } from "./repository.js";
+import { ACTIVE_POSTING_BATCH, SYNC_RUNS_KEPT } from "./repository.js";
 
 /**
  * In-memory repository — powers the CLI demo and unit tests with zero infra.
@@ -261,6 +263,31 @@ export class InMemoryRepository implements Repository {
   }
   async listActivePostingIds(): Promise<string[]> {
     return (await this.listActivePostings()).map((p) => p.id);
+  }
+  iterateActivePostings(opts?: IterateActivePostingsOptions & { fields?: "full" }): AsyncIterable<Posting[]>;
+  iterateActivePostings(opts: IterateActivePostingsOptions & { fields: "summary" }): AsyncIterable<PostingSummary[]>;
+  async *iterateActivePostings(opts: IterateActivePostingsOptions = {}): AsyncIterable<Posting[] | PostingSummary[]> {
+    const size = Math.max(1, Math.floor(opts.batchSize ?? ACTIVE_POSTING_BATCH));
+    // keyset by id, re-read per batch — the same semantics as the SQL store's `id > cursor`
+    let cursor = "";
+    for (;;) {
+      const page = [...this.postings.values()]
+        .filter((p) => p.isActive && p.status === "active" && p.id > cursor)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .slice(0, size);
+      if (!page.length) return;
+      cursor = page[page.length - 1]!.id;
+      yield opts.fields === "summary" ? page.map(summaryOf) : page;
+      if (page.length < size) return;
+    }
+  }
+  async getPostingEmbeddings(ids: string[]): Promise<Map<string, number[]>> {
+    const out = new Map<string, number[]>();
+    for (const id of ids) {
+      const e = this.postings.get(id)?.jdEmbedding;
+      if (e?.length) out.set(id, e);
+    }
+    return out;
   }
   async countActivePostings(): Promise<number> {
     let n = 0;
@@ -1069,4 +1096,10 @@ function earlierDate(a: DateLike, b: DateLike): Posting["postedAt"] {
 function isRedated(existing: Posting, newPostedAt: DateLike): boolean {
   const t = ms(newPostedAt);
   return Number.isFinite(t) && t > ms(existing.lastSeen) && t > ms(existing.firstSeen) + 2 * 86_400_000;
+}
+
+/** a posting minus its JD text and embedding (`iterateActivePostings({ fields: "summary" })`) */
+function summaryOf(p: Posting): PostingSummary {
+  const { jdText: _jd, jdEmbedding, ...rest } = p;
+  return { ...rest, jdEmbeddingDims: jdEmbedding?.length ? jdEmbedding.length : null };
 }

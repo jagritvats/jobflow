@@ -54,6 +54,8 @@ export type RenormalizedFields = PostingNormalizedPatch;
 /** what the re-normalize pass needs from a repository. */
 export interface RenormalizeStore {
   listActivePostings(): Promise<Posting[]>;
+  /** when present (every Repository), the pass streams the corpus a batch at a time instead */
+  iterateActivePostings?(opts?: { batchSize?: number }): AsyncIterable<Posting[]>;
   /** rewrite a stored posting's derived fields */
   updatePostingNormalized(id: string, patch: RenormalizedFields): Promise<void>;
 }
@@ -179,7 +181,11 @@ export async function renormalizePostings(store: RenormalizeStore): Promise<Reno
     scanned: 0, changed: 0, locations: 0, multiCountry: 0, placed: 0, agencyFlagged: 0, agencyCleared: 0, noRaw: 0,
     jdCleaned: 0, archetypes: 0, levels: 0, skills: 0, experience: 0, interview: 0,
   };
-  for (const p of await store.listActivePostings()) {
+  // per posting and reads the JD: streamed when the store can (rewriting a yielded row is safe)
+  const batches: AsyncIterable<Posting[]> | Posting[][] = store.iterateActivePostings
+    ? store.iterateActivePostings()
+    : [await store.listActivePostings()];
+  for await (const batch of batches) for (const p of batch) {
     stats.scanned++;
     if (!(typeof p.locationRaw === "string" && p.locationRaw.trim())) stats.noRaw++;
     // read before the write: a repo may hand back live objects

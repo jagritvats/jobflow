@@ -30,6 +30,7 @@ import type {
   JobType,
   Match,
   Posting,
+  PostingSummary,
   Profile,
   Resume,
   SalaryBand,
@@ -67,6 +68,17 @@ export interface Repository {
   listActivePostings(): Promise<Posting[]>;
   /** ids of active postings only: for callers that fan out per id, without loading ~18k JD texts. */
   listActivePostingIds(): Promise<string[]>;
+  /**
+   * The active corpus in batches (keyset-paged by id, ascending), so a whole-corpus pass holds
+   * one batch at a time instead of every JD + embedding (`listActivePostings` is ~280 MB at
+   * 18k postings). `fields: "summary"` skips `jdText` / `jdEmbedding` (and reports the vector's
+   * length). Each batch reads the store as it is then: a posting written mid-iteration is
+   * seen iff its id is past the cursor; updating rows already yielded is safe.
+   */
+  iterateActivePostings(opts?: IterateActivePostingsOptions & { fields?: "full" }): AsyncIterable<Posting[]>;
+  iterateActivePostings(opts: IterateActivePostingsOptions & { fields: "summary" }): AsyncIterable<PostingSummary[]>;
+  /** stored JD embeddings for these posting ids (any status); unembedded / unknown ids are absent. */
+  getPostingEmbeddings(ids: string[]): Promise<Map<string, number[]>>;
   /** fast count of active postings (no row/embedding deserialization). */
   countActivePostings(): Promise<number>;
   /**
@@ -367,6 +379,16 @@ export interface EnqueueJob {
   runtime: JobRuntime;
   payload?: Record<string, unknown>;
 }
+
+export interface IterateActivePostingsOptions {
+  /** rows per batch (default `ACTIVE_POSTING_BATCH`) */
+  batchSize?: number;
+  /** "full" (default) = whole postings; "summary" = without jdText / jdEmbedding */
+  fields?: "full" | "summary";
+}
+
+/** default batch for `iterateActivePostings`: ~7 MB of full rows, few enough round trips */
+export const ACTIVE_POSTING_BATCH = 500;
 
 export interface PurgeOptions {
   /** age threshold in days. */

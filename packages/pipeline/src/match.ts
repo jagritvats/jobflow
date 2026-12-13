@@ -2,17 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   buildCandidateSkillIndex,
   dedup,
+  dedupEmbeddingCandidates,
   projectProfileForResume,
-  rankPostings,
   recommendResume,
   resumeEmbeddingText,
+  scorePosting,
   scorePostingMulti,
   type Match,
   type Posting,
   type Profile,
   type Resume,
+  type ScoredMatch,
 } from "@jobflow/core";
 import type { Repository } from "@jobflow/db";
+import { activePostingSummaries } from "./corpus.js";
 import { localEmbedder, type Embedder } from "./embedder.js";
 import { loadFxRates } from "./fx.js";
 
@@ -78,20 +81,28 @@ export async function rebuildMatches(
   // score salary against the store's newest cached FX rates (a no-op when none are cached)
   await loadFxRates(repo).catch(() => null);
 
-  const active = await repo.listActivePostings();
+  // The corpus is held only as SUMMARIES (no JD, no vector — most of each row) for the two
+  // global steps, the embedding size and dedup; scoring then streams full postings a batch at
+  // a time, keeping just the scores. Same results as scoring one loaded array (id order).
+  const active = await activePostingSummaries(repo);
 
   // ensure a profile embedding from the SAME model as the postings': it's computed once
   // and saved, so after switching LLM_PROVIDER a stale one would be compared against
   // vectors of another size (cosine over mismatched dims is noise)
-  const dims = active.find((p) => p.jdEmbedding?.length)?.jdEmbedding?.length;
+  const dims = active.find((p) => p.jdEmbeddingDims)?.jdEmbeddingDims ?? undefined;
   if (!profile.profileEmbedding || (dims && profile.profileEmbedding.length !== dims)) {
     const text = `${profile.prefs.stackProfile.join(" ")} ${profile.prefs.targetArchetypes.join(" ")} ${profile.masterResume}`;
     profile = { ...profile, profileEmbedding: await embedder(text) };
     await repo.saveProfile(profile);
   }
 
-  // dedup → keep canonical winners only (richest source per cluster)
-  const { canonicalByPostingId } = dedup(active);
+  // dedup → keep canonical winners only (richest source per cluster). Clustering needs the whole
+  // set, but reads a JD vector only for cross-source cluster leads — fetch just those
+  const vectors = await repo.getPostingEmbeddings([...dedupEmbeddingCandidates(active)]);
+  const { canonicalByPostingId } = dedup(
+    active.map((p) => ({ id: p.id, companyName: p.companyName, title: p.title, location: p.location, source: p.source, jdEmbedding: vectors.get(p.id) ?? null })),
+  );
+  vectors.clear();
   const activeById = new Map(active.map((p) => [p.id, p]));
   for (const [pid, cid] of canonicalByPostingId) {
     const stored = activeById.get(pid)?.canonicalId ?? null;
@@ -101,7 +112,19 @@ export async function rebuildMatches(
     if (stored !== want) await repo.setCanonical(pid, want);
   }
   const canonicalIds = new Set(canonicalByPostingId.values());
-  const canonical: Posting[] = active.filter((p) => canonicalIds.has(p.id));
+  activeById.clear();
+  active.length = 0; // the summaries are done with; only the ids above are kept
+  let scoredCount = 0;
+  /** every canonical posting, full, a batch at a time (the scorer reads the JD + vector) */
+  async function* eachCanonical(): AsyncGenerator<Posting> {
+    for await (const batch of repo.iterateActivePostings()) {
+      for (const p of batch) {
+        if (!canonicalIds.has(p.id)) continue;
+        scoredCount++;
+        yield p;
+      }
+    }
+  }
 
   // Load multi-résumé variants (if any) and ensure each has a matching-dim cached embedding
   let resumes: Resume[] = await repo.listResumes(profile.tenantId);
@@ -131,13 +154,14 @@ export async function rebuildMatches(
       repo.listKnowledge(profile.tenantId),
     ]);
     const skillIndex = buildCandidateSkillIndex(resumes, evidence, kbDocs, profile.prefs.stackProfile);
-    const scoredAll = canonical.map((p) => {
+    const scoredAll: Array<{ multi: ReturnType<typeof scorePostingMulti>; advice: ReturnType<typeof recommendResume> | null }> = [];
+    for await (const p of eachCanonical()) {
       const multi = scorePostingMulti(p, profile, resumes);
       const advice = multi.winningResume
         ? recommendResume(p, multi.winningResume, resumes, multi.resumeScores, skillIndex)
         : null;
-      return { multi, advice };
-    });
+      scoredAll.push({ multi, advice });
+    }
     const ranked = scoredAll.filter((x) => x.multi.best.rulePass).sort((a, b) => b.multi.best.score - a.multi.best.score);
     const excluded = scoredAll.filter((x) => !x.multi.best.rulePass);
     rankedCount = ranked.length;
@@ -167,7 +191,11 @@ export async function rebuildMatches(
       };
     });
   } else {
-    const { ranked, excluded } = rankPostings(canonical, profile);
+    // rankPostings, streamed: score each, then the same filter + stable sort over the whole set
+    const scored: ScoredMatch[] = [];
+    for await (const p of eachCanonical()) scored.push(scorePosting(p, profile));
+    const ranked = scored.filter((s) => s.rulePass).sort((a, b) => b.score - a.score);
+    const excluded = scored.filter((s) => !s.rulePass);
     rankedCount = ranked.length;
     excludedCount = excluded.length;
     topPostingIds = ranked.slice(0, 30).map((r) => r.postingId);
@@ -193,12 +221,18 @@ export async function rebuildMatches(
     }));
   }
 
-  const byId = new Map(canonical.map((p) => [p.id, p]));
   const top = opts.narrator?.top ?? DEFAULT_NARRATE_TOP;
+  const topMatches = matches.filter((m) => m.rulePass).sort((a, b) => b.score - a.score).slice(0, top);
+  // only the narrated few are re-read whole
+  const byId = new Map<string, Posting>();
+  for (const m of topMatches) {
+    const p = await repo.getPosting(m.postingId);
+    if (p) byId.set(p.id, p);
+  }
   const n = await applyNarratives(
     repo,
     profile,
-    matches.filter((m) => m.rulePass).sort((a, b) => b.score - a.score).slice(0, top),
+    topMatches,
     byId,
     opts.narrator,
     new Map(resumes.map((r) => [r.id, r])),
@@ -207,7 +241,7 @@ export async function rebuildMatches(
   await repo.saveMatches(matches);
 
   return {
-    scored: canonical.length,
+    scored: scoredCount,
     ranked: rankedCount,
     excluded: excludedCount,
     topPostingIds,

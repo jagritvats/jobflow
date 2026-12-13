@@ -496,13 +496,23 @@ If something is wrong, [Troubleshooting](guides/troubleshooting.md) covers each 
 ### `jobflow serve`
 
 ```bash
-pnpm jobflow serve [-p 3000] [--dev]
+pnpm jobflow serve [-p 3000] [--dev] [--rebuild] [--max-heap <mb>]
 ```
 
-Starts the web UI on the **same** data (`next start` if the web app is built, else
-`next dev`). The local database is single-writer: while `serve` runs it holds the data
-dir, and other `jobflow` commands stop with a clear message pointing at the running UI
-instead of risking your data. Ctrl-C stops the server (and its whole process tree).
+Starts the web UI on the **same** data. It runs the production server (`next start`); the
+first run builds the web app once (`next build`, a few minutes), and later runs start
+straight away. After pulling new code, add `--rebuild`. `--dev` runs `next dev` instead
+(hot reload, for working on the UI): it keeps a compiler and every compiled page in memory,
+so it uses several times more.
+
+The server's heap is capped: 2048 MB by default, or 4096 MB with `--dev`. If a pass runs
+away, it fails fast instead of swapping your machine. Set the cap with `--max-heap <mb>` or
+the `JOBFLOW_MAX_HEAP_MB` environment variable; `0` turns it off. If your `NODE_OPTIONS`
+already sets `--max-old-space-size`, that cap is used unless you pass one.
+
+The local database is single-writer: while `serve` runs it holds the data dir, and other
+`jobflow` commands stop with a clear message pointing at the running UI instead of risking
+your data. Ctrl-C stops the server (and its whole process tree).
 
 The UI's pages mirror the commands: **Jobs** (`/`, like `jobflow feed`), **Search**
 (`/search`, `jobflow search`), **Applications** (`/applications`, `jobflow track`),

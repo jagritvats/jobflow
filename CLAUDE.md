@@ -66,6 +66,7 @@ After editing `core`/`adapters`/`pipeline`, run `pnpm demo` — it hits live fre
 
 ## Gotchas
 
+- Don't call `repo.listActivePostings()` in a sync / rank / request path: every JD + embedding is ~280 MB at 18k postings. Stream `iterateActivePostings()` per batch, hold `activePostingSummaries()` (no JD / vector) when a pass needs the whole set, or use `countActivePostings()` / `listActivePostingIds()`. `scripts/bench/corpus-memory.ts` measures it.
 - The in-memory repo doesn't persist across processes; the CLI and web app default to PGlite (`~/.jobflow`, or `JOBFLOW_DATA_DIR` — use a scratch dir while developing). PGlite is single-writer (a lockfile guards the data dir) — use Postgres for concurrent processes.
 - The web app never polls inside a request: an empty corpus starts one deduped background sync (`startCorpusSync`); a not-yet-onboarded user gets an unscored browse feed.
 - Offline embeddings (`localEmbed`) are a *dev fallback* — semantic discrimination is weak; archetype/stack/location signals carry ranking until a real embedding model is set via `LLM_PROVIDER`.

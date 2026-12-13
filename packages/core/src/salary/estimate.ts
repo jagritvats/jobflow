@@ -1,4 +1,4 @@
-import type { Posting, SalaryEstimate } from "../schema/entities.js";
+import type { Posting, PostingSummary, SalaryEstimate } from "../schema/entities.js";
 import type { RoleArchetype, SalaryConfidence } from "../schema/enums.js";
 import {
   MARKET_CURRENCY,
@@ -127,7 +127,7 @@ const ENG = new Set<RoleArchetype>([
 const CORE = new Set<RoleArchetype>(["backend", "platform", "infra_devops", "sre", "fullstack"]);
 
 /** A stated band with both ends becomes a comparable; floors/caps and staffing agencies say too little. */
-export function compSampleOf(p: Posting, companyTier?: CompanyPayTier | null): CompSample | null {
+export function compSampleOf(p: PostingSummary, companyTier?: CompanyPayTier | null): CompSample | null {
   if (p.postedByAgency) return null;
   const s = p.salary;
   if (s.source === "none" || s.min == null || s.max == null) return null;
@@ -152,7 +152,7 @@ export function compSampleOf(p: Posting, companyTier?: CompanyPayTier | null): C
   };
 }
 
-export function estimateTargetOf(p: Posting, companyTier?: CompanyPayTier | null): EstimateTarget | null {
+export function estimateTargetOf(p: PostingSummary, companyTier?: CompanyPayTier | null): EstimateTarget | null {
   const market = salaryMarketOf(p.location, hasStatedSalary(p) ? p.salary.currency : null);
   if (!market) return null;
   const lvl = salaryLevelOf(p.levelBand, p.experience);

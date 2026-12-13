@@ -4,6 +4,7 @@ export * from "./match.js";
 export * from "./discover.js";
 export * from "./enrich.js";
 export * from "./salary.js";
+export * from "./corpus.js";
 export * from "./renormalize.js";
 export * from "./fx.js";
 export * from "./import.js";

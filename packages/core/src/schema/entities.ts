@@ -313,6 +313,13 @@ export const Posting = z.object({
   dedupKey: z.string(),
 });
 export type Posting = z.infer<typeof Posting>;
+/**
+ * A posting without its two heavy fields — the JD text and the embedding are most of a
+ * row's bytes (~280 MB across an 18k corpus) — for whole-corpus passes that read neither
+ * (pay estimation, expiry sweeps, dedup pre-grouping). `jdEmbeddingDims` is the stored
+ * vector's length (null when unembedded); absent on a full `Posting`, which stays assignable.
+ */
+export type PostingSummary = Omit<Posting, "jdText" | "jdEmbedding"> & { jdEmbeddingDims?: number | null };
 
 // ── Evidence Bank — the anti-hallucination spine (§4, §5) ──
 export const Evidence = z.object({

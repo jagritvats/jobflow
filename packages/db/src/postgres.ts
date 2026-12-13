@@ -22,6 +22,7 @@ import type {
   Match,
   ParsedLocation,
   Posting,
+  PostingSummary,
   Profile,
   Resume,
   ResumeAdvice,
@@ -44,6 +45,7 @@ import type {
   EnqueueJob,
   InterviewQuestionFilter,
   InterviewReportFilter,
+  IterateActivePostingsOptions,
   NewPosting,
   PurgeOptions,
   Repository,
@@ -51,7 +53,7 @@ import type {
   UpsertCompany,
 } from "./repository.js";
 import type { PostingNormalizedPatch } from "./repository.js";
-import { SYNC_RUNS_KEPT } from "./repository.js";
+import { ACTIVE_POSTING_BATCH, SYNC_RUNS_KEPT } from "./repository.js";
 import { pgPoolClient, sqlState, type SqlClient, type SqlRow } from "./sql.js";
 
 /**
@@ -262,6 +264,54 @@ export class PgRepository implements Repository {
   async listActivePostingIds(): Promise<string[]> {
     const { rows } = await this.q<{ id: string }>("select id from posting where is_active = true and status = 'active'");
     return rows.map((r) => r.id);
+  }
+  iterateActivePostings(opts?: IterateActivePostingsOptions & { fields?: "full" }): AsyncIterable<Posting[]>;
+  iterateActivePostings(opts: IterateActivePostingsOptions & { fields: "summary" }): AsyncIterable<PostingSummary[]>;
+  async *iterateActivePostings(opts: IterateActivePostingsOptions = {}): AsyncIterable<Posting[] | PostingSummary[]> {
+    const size = Math.max(1, Math.floor(opts.batchSize ?? ACTIVE_POSTING_BATCH));
+    const summary = opts.fields === "summary";
+    // the vector's length only — jsonb_array_length reads its header, never ships the floats
+    const cols = summary
+      ? `${await this.postingSummaryColumns()}, case when jsonb_typeof(jd_embedding) = 'array' then nullif(jsonb_array_length(jd_embedding), 0) end as jd_embedding_dims`
+      : "*";
+    let cursor: string | null = null;
+    for (;;) {
+      const { rows }: { rows: SqlRow[] } = cursor == null
+        ? await this.q(`select ${cols} from posting where is_active = true and status = 'active' order by id limit $1`, [size])
+        : await this.q(`select ${cols} from posting where is_active = true and status = 'active' and id > $2::uuid order by id limit $1`, [size, cursor]);
+      if (!rows.length) return;
+      cursor = String(rows[rows.length - 1]!.id);
+      yield summary ? rows.map(rowToPostingSummary) : rows.map(rowToPosting);
+      if (rows.length < size) return;
+    }
+  }
+  /** every posting column but the JD text + embedding, read from the live schema once (new columns follow). */
+  private summaryColumns: Promise<string> | null = null;
+  private postingSummaryColumns(): Promise<string> {
+    this.summaryColumns ??= this.q<{ column_name: string }>(
+      `select column_name from information_schema.columns
+       where table_schema = current_schema() and table_name = 'posting' and column_name not in ('jd_text', 'jd_embedding')
+       order by ordinal_position`,
+    ).then(({ rows }) => {
+      if (!rows.length) throw new Error("posting table not found");
+      return rows.map((r) => `"${String(r.column_name).replace(/"/g, '""')}"`).join(", ");
+    });
+    this.summaryColumns.catch(() => (this.summaryColumns = null)); // a failed read is retried next call
+    return this.summaryColumns;
+  }
+  async getPostingEmbeddings(ids: string[]): Promise<Map<string, number[]>> {
+    const out = new Map<string, number[]>();
+    for (let i = 0; i < ids.length; i += ACTIVE_POSTING_BATCH) {
+      const { rows } = await this.q<{ id: string; jd_embedding: unknown }>(
+        "select id, jd_embedding from posting where id = any($1::uuid[]) and jd_embedding is not null",
+        [ids.slice(i, i + ACTIVE_POSTING_BATCH)],
+      );
+      for (const r of rows) {
+        const e = parseJson<number[] | null>(r.jd_embedding, null);
+        if (Array.isArray(e) && e.length) out.set(String(r.id), e);
+      }
+    }
+    return out;
   }
   async countActivePostings(): Promise<number> {
     const { rows } = await this.q<{ n: number }>(
@@ -1400,6 +1450,10 @@ function rowToPosting(r: SqlRow): Posting {
     status: r.status ?? "active", invalidReason: r.invalid_reason ?? null, invalidatedAt: r.invalidated_at ?? null,
     canonicalId: r.canonical_id, dedupKey: r.dedup_key,
   };
+}
+function rowToPostingSummary(r: SqlRow): PostingSummary {
+  const { jdText: _jd, jdEmbedding: _emb, ...rest } = rowToPosting(r);
+  return { ...rest, jdEmbeddingDims: num(r.jd_embedding_dims) };
 }
 function rowToProfile(r: SqlRow): Profile {
   return {

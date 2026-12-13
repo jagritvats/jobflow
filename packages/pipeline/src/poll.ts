@@ -1,4 +1,4 @@
-import { AtsType, SourceKind, normCompany, type Company, type SyncPhaseId } from "@jobflow/core";
+import { AtsType, SourceKind, normCompany, type Company, type PostingSummary, type SyncPhaseId } from "@jobflow/core";
 import { atsAdapter, atsLinksFromRaws, fetchTelegramChannel, getAdapter, takeFeedError } from "@jobflow/adapters";
 import type { Repository } from "@jobflow/db";
 import { ingestCompany, ingestFromAdapter } from "./ingest.js";
@@ -6,6 +6,7 @@ import { DEFAULT_CONCURRENCY, discoverCompanies, mapPoolKeyed, resolveDiscovered
 import { harvestLinks } from "./harvest.js";
 import { localEmbedder, type Embedder } from "./embedder.js";
 import { ensureSalaryCalibration, estimatePostingSalaries, refreshSalaryBenchmarks, reparseSalariesIfStale } from "./salary.js";
+import { activePostingSummaries } from "./corpus.js";
 import { fxRefreshEnabled, loadFxRates, refreshFxRates } from "./fx.js";
 import { renormalizeIfStale, renormalizeSummary, type RenormalizeRun } from "./renormalize.js";
 import { resolveDiscoveryPlan, type CustomSourceTarget, type DiscoveryPlan, type SearchTarget } from "./discovery.js";
@@ -206,8 +207,9 @@ export async function pollAll(repo: Repository, opts: PollOptions = {}): Promise
   emit({ type: "phase", phase: "process", state: "start" });
   try {
     // the active corpus, loaded ONCE for the whole phase (it was read up to 4 times, each a
-    // full copy with embeddings); nothing below rewrites stated pay, so one read stays valid
-    const active = await repo.listActivePostings();
+    // full copy with embeddings); nothing below rewrites stated pay, so one read stays valid.
+    // Summaries: pay never reads the JD or the embedding — the bulk of each row
+    const active = await activePostingSummaries(repo);
     if (opts.refreshFx !== false) {
       await refreshSalaryBenchmarks(repo, { active }).catch(() => {});
     }
@@ -513,7 +515,13 @@ function customLabel(t: CustomSourceTarget): string {
 export async function expireUnseenBoardPostings(repo: Repository, now = Date.now()): Promise<number> {
   const cutoff = now - BOARD_TTL_DAYS * DAY_MS;
   const nonBoard = new Set<string>(NON_BOARD_SOURCES);
-  const old = (await repo.listActivePostings()).filter((p) => !nonBoard.has(p.source) && time(p.lastSeen) < cutoff);
+  // streamed summaries: only the few unseen board postings are kept, never the corpus
+  const old: Array<Pick<PostingSummary, "id" | "companyId" | "lastSeen">> = [];
+  for await (const batch of repo.iterateActivePostings({ fields: "summary" })) {
+    for (const p of batch) {
+      if (!nonBoard.has(p.source) && time(p.lastSeen) < cutoff) old.push({ id: p.id, companyId: p.companyId, lastSeen: p.lastSeen });
+    }
+  }
   if (!old.length) return 0;
   const companies = new Map((await repo.listCompanies()).map((c) => [c.id, c]));
   const gone = old.filter((p) => {

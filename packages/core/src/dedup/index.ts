@@ -82,6 +82,9 @@ export interface DedupResult {
   canonicalIds: string[];
 }
 
+/** what clustering reads from a posting — never its JD text */
+export type DedupPosting = Pick<Posting, "id" | "companyName" | "title" | "location" | "source" | "jdEmbedding">;
+
 export interface DedupOptions {
   /** JD-embedding cosine that lets two near-identical titles merge across sources (default 0.92) */
   embeddingThreshold?: number;
@@ -102,12 +105,12 @@ export interface DedupOptions {
  *            level, a compatible location, and near-identical titles — the embedding can
  *            confirm a close title, never stand in for one.
  */
-export function dedup(postings: Posting[], opts: DedupOptions = {}): DedupResult {
+export function dedup(postings: readonly DedupPosting[], opts: DedupOptions = {}): DedupResult {
   const threshold = opts.embeddingThreshold ?? 0.92;
   const canonicalByPostingId = new Map<string, string>();
 
   // stage 1: bucket by exact key — recomputed, since stored keys may predate a key change
-  const byKey = new Map<string, Posting[]>();
+  const byKey = new Map<string, DedupPosting[]>();
   for (const p of postings) {
     const k = postingDedupKey(p);
     const bucket = byKey.get(k);
@@ -116,14 +119,14 @@ export function dedup(postings: Posting[], opts: DedupOptions = {}): DedupResult
   }
 
   // stage 2: cross-source near-collisions, compared only within one company
-  const byCompany = new Map<string, Posting[][]>();
+  const byCompany = new Map<string, DedupPosting[][]>();
   for (const cluster of byKey.values()) {
     const c = normCompany(cluster[0]!.companyName);
     const list = byCompany.get(c);
     if (list) list.push(cluster);
     else byCompany.set(c, [cluster]);
   }
-  const merged: Posting[][] = [];
+  const merged: DedupPosting[][] = [];
   for (const clusters of byCompany.values()) merged.push(...mergeCrossSource(clusters, threshold));
 
   const canonicalIds: string[] = [];
@@ -136,20 +139,50 @@ export function dedup(postings: Posting[], opts: DedupOptions = {}): DedupResult
   return { canonicalByPostingId, canonicalIds };
 }
 
+/**
+ * The ids whose JD embedding `dedup` can consult, given the same postings in the same order —
+ * so a whole-corpus caller can cluster summaries (no embeddings) and fetch vectors for just
+ * these. Stage 2 only compares the LEAD of each stage-1 cluster, only within a company that has
+ * 2+ clusters, and only across disjoint sources — a company seen through one source never
+ * reaches the embedding. A superset of what's read: `dedup` over postings carrying embeddings
+ * for these ids only gives the same result as over postings carrying all of them.
+ */
+export function dedupEmbeddingCandidates(postings: readonly Omit<DedupPosting, "jdEmbedding">[]): Set<string> {
+  const byKey = new Map<string, Omit<DedupPosting, "jdEmbedding">>();
+  for (const p of postings) {
+    const k = postingDedupKey(p);
+    if (!byKey.has(k)) byKey.set(k, p); // the cluster's lead: its first member in input order
+  }
+  const leadsByCompany = new Map<string, { leads: string[]; sources: Set<string> }>();
+  for (const p of postings) {
+    const c = normCompany(p.companyName);
+    const e = leadsByCompany.get(c) ?? { leads: [], sources: new Set<string>() };
+    e.sources.add(p.source);
+    if (byKey.get(postingDedupKey(p)) === p) e.leads.push(p.id);
+    leadsByCompany.set(c, e);
+  }
+  const out = new Set<string>();
+  for (const { leads, sources } of leadsByCompany.values()) {
+    if (leads.length < 2 || sources.size < 2) continue;
+    for (const id of leads) out.add(id);
+  }
+  return out;
+}
+
 interface ClusterInfo {
-  members: Posting[];
+  members: DedupPosting[];
   sources: Set<string>;
   tokens: Set<string>;
   level: string;
 }
 
-function infoOf(cluster: Posting[]): ClusterInfo {
+function infoOf(cluster: DedupPosting[]): ClusterInfo {
   const lead = cluster[0]!;
   const [level = "x", words = ""] = dedupTitleKey(lead.title).split("~");
   return { members: [...cluster], sources: new Set(cluster.map((p) => p.source)), tokens: new Set(words.split("-").filter(Boolean)), level };
 }
 
-function mergeCrossSource(clusters: Posting[][], threshold: number): Posting[][] {
+function mergeCrossSource(clusters: DedupPosting[][], threshold: number): DedupPosting[][] {
   if (clusters.length === 1) return clusters;
   const result: ClusterInfo[] = [];
   for (const cluster of clusters) {

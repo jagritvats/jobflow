@@ -48,8 +48,8 @@ export async function POST(req: Request) {
   }
   const r = await finishOnboarding(repo, getFileStore(), auth.tenantId, parsed.data);
   // rank now if there's a corpus; otherwise sync first (in the background, single-user only)
-  const corpus = await repo.listActivePostings();
-  if (corpus.length) await rankTenant(repo, auth.tenantId);
+  // a count, not the corpus: loading every posting just to test for one cost ~280 MB
+  if ((await repo.countActivePostings()) > 0) await rankTenant(repo, auth.tenantId);
   else if (process.env.JOBFLOW_AUTH !== "password") void startCorpusSync(repo, async () => void (await rankTenant(repo, auth.tenantId)), undefined, { trigger: "first_run" });
   return NextResponse.json(r);
 }
