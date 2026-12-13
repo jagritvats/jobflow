@@ -26,6 +26,10 @@ import type {
   Match,
   Posting,
   PostingSummary,
+  PrepItemKind,
+  PrepItemState,
+  PrepItemStatus,
+  PrepPlanRecord,
   Profile,
   Resume,
   SalaryBand,
@@ -86,6 +90,8 @@ export class InMemoryRepository implements Repository {
   private follows = new Map<string, Set<string>>(); // tenantId → companyIds
   private interviewReports: InterviewReport[] = [];
   private interviewQuestions: InterviewQuestion[] = [];
+  private prepPlans: PrepPlanRecord[] = [];
+  private prepItems: PrepItemState[] = [];
 
   async upsertCompany(c: UpsertCompany): Promise<Company> {
     const existingId = this.companyByNorm.get(c.nameNorm);
@@ -1044,6 +1050,78 @@ export class InMemoryRepository implements Repository {
   }
   async deleteInterviewQuestion(tenantId: string, id: string): Promise<void> {
     this.interviewQuestions = this.interviewQuestions.filter((q) => !(q.id === id && q.tenantId === tenantId));
+  }
+
+  // ── prep plans (one per tenant + posting; items keyed plan + kind + ref) ──
+  async getPrepPlan(tenantId: string, postingId: string): Promise<PrepPlanRecord | null> {
+    // like the SQL FK's cascade: a plan for a posting that's gone is gone too
+    if (!this.postings.has(postingId)) return null;
+    const p = this.prepPlans.find((x) => x.tenantId === tenantId && x.postingId === postingId);
+    return p ? structuredClone(p) : null;
+  }
+  async savePrepPlan(p: PrepPlanRecord): Promise<PrepPlanRecord> {
+    if (!this.postings.has(p.postingId)) throw new Error(`prep plan: posting ${p.postingId} doesn't exist`);
+    const ownResume = p.baseResumeId && (this.resumes.get(p.tenantId) ?? []).some((r) => r.id === p.baseResumeId) ? p.baseResumeId : null;
+    const now = new Date().toISOString();
+    const at = this.prepPlans.findIndex((x) => x.tenantId === p.tenantId && x.postingId === p.postingId);
+    if (at >= 0) {
+      const prev = this.prepPlans[at]!;
+      const next: PrepPlanRecord = { ...structuredClone(p), id: prev.id, baseResumeId: ownResume, createdAt: prev.createdAt, updatedAt: now };
+      this.prepPlans[at] = next;
+      return structuredClone(next);
+    }
+    const idTaken = this.prepPlans.some((x) => x.id === p.id);
+    const row: PrepPlanRecord = { ...structuredClone(p), id: idTaken ? randomUUID() : p.id, baseResumeId: ownResume, createdAt: now, updatedAt: now };
+    this.prepPlans.push(row);
+    return structuredClone(row);
+  }
+  async deletePrepPlan(tenantId: string, postingId: string): Promise<void> {
+    const gone = new Set(this.prepPlans.filter((x) => x.tenantId === tenantId && x.postingId === postingId).map((x) => x.id));
+    this.prepPlans = this.prepPlans.filter((x) => !gone.has(x.id));
+    this.prepItems = this.prepItems.filter((x) => !gone.has(x.planId));
+  }
+  private ownsPlan(tenantId: string, planId: string): boolean {
+    return this.prepPlans.some((x) => x.id === planId && x.tenantId === tenantId);
+  }
+  async listPrepItems(tenantId: string, planId: string): Promise<PrepItemState[]> {
+    return this.prepItems
+      .filter((x) => x.planId === planId && x.tenantId === tenantId)
+      .sort((a, b) => a.kind.localeCompare(b.kind) || a.ref.localeCompare(b.ref))
+      .map((x) => structuredClone(x));
+  }
+  async setPrepItemStatus(tenantId: string, planId: string, kind: PrepItemKind, ref: string, status: PrepItemStatus): Promise<PrepItemState | null> {
+    if (!this.ownsPlan(tenantId, planId)) return null;
+    const now = new Date().toISOString();
+    const hit = this.prepItems.find((x) => x.planId === planId && x.kind === kind && x.ref === ref);
+    if (hit) {
+      hit.status = status;
+      hit.updatedAt = now;
+      return structuredClone(hit);
+    }
+    const row: PrepItemState = { planId, tenantId, kind, ref, status, due: null, updatedAt: now };
+    this.prepItems.push(row);
+    return structuredClone(row);
+  }
+  async syncPrepItems(
+    tenantId: string,
+    planId: string,
+    items: ReadonlyArray<{ kind: PrepItemKind; ref: string; due: string | null }>,
+  ): Promise<PrepItemState[]> {
+    if (!this.ownsPlan(tenantId, planId)) return [];
+    const now = new Date().toISOString();
+    const want = new Map(items.map((it) => [`${it.kind}\u0000${it.ref}`, it]));
+    const kept: PrepItemState[] = [];
+    for (const x of this.prepItems.filter((r) => r.planId === planId)) {
+      const it = want.get(`${x.kind}\u0000${x.ref}`);
+      if (!it) continue;
+      if (x.due !== it.due) x.updatedAt = now;
+      x.due = it.due;
+      kept.push(x);
+      want.delete(`${x.kind}\u0000${x.ref}`);
+    }
+    for (const it of want.values()) kept.push({ planId, tenantId, kind: it.kind, ref: it.ref, status: "todo", due: it.due, updatedAt: now });
+    this.prepItems = [...this.prepItems.filter((r) => r.planId !== planId), ...kept];
+    return this.listPrepItems(tenantId, planId);
   }
 }
 

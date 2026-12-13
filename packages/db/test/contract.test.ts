@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   ProfilePrefs,
+  buildPrepPlan,
   normCompany,
+  priorProcess,
   type DiscoverySource,
   type Evidence,
   type InterviewProcess,
@@ -493,6 +495,83 @@ describe.each(stores)("Repository contract — %s", (name, open) => {
     expect(await repo.listInterviewQuestions(t1, { companyId: co.id })).toHaveLength(2);
     await repo.deleteInterviewQuestion(t1, q1.id);
     expect((await repo.listInterviewQuestions(t1, { companyId: co.id })).map((q) => q.id)).toEqual([shared.id]);
+  });
+
+  it("prep plans: one per tenant + posting, private; item statuses survive a rebuild's sync; delete takes the items", async () => {
+    const [t1, t2] = [await newTenant(), await newTenant()];
+    const co = await repo.upsertCompany({ name: "Acme", nameNorm: `acme-${randomUUID()}`, atsType: "greenhouse", atsSlug: "acme" });
+    const posting = await repo.upsertPosting(postingFor(co.id));
+    const now = new Date();
+    const resume = await repo.saveResume({
+      id: randomUUID(), tenantId: t1, slug: "backend", name: "Backend", category: "backend", tags: [], targetArchetypes: ["backend"],
+      skills: ["go"], resumeText: "Backend engineer", resumeLatex: "", resumeFile: null, embedding: null, isDefault: true, createdAt: now, updatedAt: now,
+    });
+    const scope: InterviewScope = { companyId: co.id, companyName: "Acme", archetype: "backend", level: "mid", country: null, segment: "product_company" };
+    const plan = buildPrepPlan({
+      posting: { id: posting.id, title: posting.title, companyName: "Acme", jdSkills: ["go"], requirements: [], roleArchetype: "backend" },
+      outlook: { best: priorProcess(scope), questions: [], scope },
+      resume: null,
+      evidence: [],
+      knowledge: [],
+      budget: { kind: "preset", preset: "4h" },
+      track: "trad",
+      today: "2026-12-01",
+    });
+    const rec = { id: randomUUID(), tenantId: t1, postingId: posting.id, baseResumeId: resume.id, budget: "4h", interviewDate: null, plan, inputHash: "h1" };
+
+    const saved = await repo.savePrepPlan(rec);
+    expect(saved).toMatchObject({ id: rec.id, tenantId: t1, postingId: posting.id, baseResumeId: resume.id, budget: "4h", interviewDate: null, inputHash: "h1" });
+    expect(plain(saved.plan)).toEqual(plain(plan));
+    expect(saved.createdAt).toBeTruthy();
+
+    // upsert by tenant + posting: same row, new budget and hash
+    const again = await repo.savePrepPlan({ ...rec, id: randomUUID(), budget: "date", interviewDate: "2026-12-20", inputHash: "h2" });
+    expect(again).toMatchObject({ id: saved.id, budget: "date", interviewDate: "2026-12-20", inputHash: "h2" });
+    expect(iso(again.createdAt)).toBe(iso(saved.createdAt));
+
+    // another tenant's plan for the same posting is its own; a résumé that isn't theirs is stored as null
+    const other = await repo.savePrepPlan({ ...rec, id: saved.id, tenantId: t2 });
+    expect(other.id).not.toBe(saved.id);
+    expect(other.baseResumeId).toBeNull();
+    expect((await repo.getPrepPlan(t2, posting.id))?.id).toBe(other.id);
+    expect((await repo.getPrepPlan(t1, posting.id))?.inputHash).toBe("h2");
+    expect(await repo.getPrepPlan(t1, randomUUID())).toBeNull();
+
+    // items: created as todo, statuses set per tenant
+    const first = await repo.syncPrepItems(t1, saved.id, [
+      { kind: "concept", ref: "hld.queues", due: null },
+      { kind: "question", ref: "gen:dsa.dp", due: "2026-12-02" },
+    ]);
+    expect(first.map((i) => [i.kind, i.ref, i.status, i.due])).toEqual([
+      ["concept", "hld.queues", "todo", null],
+      ["question", "gen:dsa.dp", "todo", "2026-12-02"],
+    ]);
+    expect(await repo.setPrepItemStatus(t1, saved.id, "concept", "hld.queues", "done")).toMatchObject({ status: "done", due: null });
+    expect(await repo.setPrepItemStatus(t1, saved.id, "question", "gen:dsa.dp", "doing")).toMatchObject({ status: "doing", due: "2026-12-02" });
+    expect(await repo.setPrepItemStatus(t2, saved.id, "concept", "hld.queues", "skipped")).toBeNull(); // not t2's plan
+    expect(await repo.syncPrepItems(t2, saved.id, [])).toEqual([]);
+    expect(await repo.listPrepItems(t2, saved.id)).toEqual([]);
+
+    // a rebuild: the surviving item keeps its status (due updated), the dropped one goes, a new one is todo
+    const second = await repo.syncPrepItems(t1, saved.id, [
+      { kind: "concept", ref: "hld.queues", due: "2026-12-03" },
+      { kind: "story", ref: "behavioral.conflict:suggested", due: null },
+    ]);
+    expect(second.map((i) => [i.kind, i.ref, i.status, i.due])).toEqual([
+      ["concept", "hld.queues", "done", "2026-12-03"],
+      ["story", "behavioral.conflict:suggested", "todo", null],
+    ]);
+    // setting a status on an item the plan doesn't list yet creates it
+    expect(await repo.setPrepItemStatus(t1, saved.id, "ask", "engineer", "done")).toMatchObject({ kind: "ask", ref: "engineer", status: "done" });
+    expect(await repo.listPrepItems(t1, saved.id)).toHaveLength(3);
+
+    // delete is per tenant and takes the items with it
+    await repo.deletePrepPlan(t2, posting.id);
+    expect(await repo.getPrepPlan(t2, posting.id)).toBeNull();
+    expect((await repo.getPrepPlan(t1, posting.id))?.id).toBe(saved.id);
+    await repo.deletePrepPlan(t1, posting.id);
+    expect(await repo.getPrepPlan(t1, posting.id)).toBeNull();
+    expect(await repo.listPrepItems(t1, saved.id)).toEqual([]);
   });
 
   it("a posting round-trips its JD-stated interview process; updatePostingNormalized rewrites it only when given", async () => {

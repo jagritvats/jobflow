@@ -11,8 +11,10 @@ import {
   RoleArchetype,
   diversifyByCompany,
   diversifyKey,
+  parsePrepBudget,
   scorePosting,
   type Posting,
+  type PrepBudget,
   type SyncProgress,
 } from "@jobflow/core";
 import type { FileStore, Repository } from "@jobflow/db";
@@ -34,6 +36,7 @@ import {
   getFeed,
   getInterviewOutlook,
   getJob,
+  getPrepPlan,
   importInterviewResearch,
   listKnowledgeDocs,
   listResumes,
@@ -73,6 +76,7 @@ import { buildQuery, describeQuery, isEmptyQuery } from "./query.js";
 import { ToolError, TransientResults, findPosting, keepResolved } from "./refs.js";
 import { StoreBusyError } from "./store.js";
 import { registerPrompts } from "./prompts.js";
+import { PrepPlanOut, prepPlanOut, prepPlanText } from "./prepDto.js";
 
 /**
  * JobFlow as an MCP server: AI agents (Claude Code, Claude Desktop, any MCP client) query
@@ -448,6 +452,7 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
         "Anything you write for the user must rest on their own material (use draft_document, or the tailor_application prompt if you write it yourself) — rephrase, reorder, trim; never invent.",
         "list_resumes shows the user's base résumés (each job is scored against all of them; a close_call means two are about equal); list_knowledge shows what knowledge-base notes and wording rules a draft can draw on.",
         "Interview research: get_interview_outlook shows a job's or company's hiring process with its basis (a guess is always labelled one); to research more, follow the research_interviews prompt and send the result to save_interview_research — a source URL for every claim, questions paraphrased, unknowns listed rather than guessed.",
+        "get_prep_plan turns that outlook and the user's own material into a prep plan per round (topics, practice outlines, stories, red flags, a schedule); suggested stories are empty slots, never things that happened, and practice cards are outlines, not answers.",
       ].join("\n"),
     },
   );
@@ -1068,6 +1073,40 @@ export function createJobflowMcpServer(ctx: JobflowMcpContext, opts: JobflowMcpO
             ),
           );
           return ok(importText(r, args.reported ? 'labelled "reported"' : 'labelled "your loop"'), r);
+        }),
+      ),
+  );
+
+  // ── prep plan (deterministic, from the outlook + the user's own material; read-only here) ──
+  server.registerTool(
+    "get_prep_plan",
+    {
+      title: "Prep plan for a job's interviews",
+      description:
+        "A deterministic prep plan for a job (`job`): per round, what it tests and who runs it, topics ranked by how much the job wants them × how squarely the round tests them × the user's gap, practice questions (past questions first, else generic drills) with OUTLINES of how to work them — never model answers — stories matched from the user's Evidence Bank and notes (anything unmatched is a `suggested` slot: never present it as something that happened), résumé claims likely to be probed with a defence from the user's own material, questions to ask, flashcards, and a schedule for the budget (`budget` 15m | 1h | 4h | 1d | 3d | 7d, or an interview `date`). " +
+        "Read-only: it returns the user's saved plan and ticks, or builds a preview without saving. `markdown: true` returns the full cram sheet as text. Prep information only; it never changes a score.",
+      inputSchema: {
+        job: z.string().describe("a posting id or unique prefix"),
+        budget: z.string().optional().describe("15m, 1h, 4h, 1d, 3d or 7d (default: the saved plan's budget, else 4h)"),
+        date: z.string().optional().describe("or the interview date, YYYY-MM-DD: a day-by-day schedule until then"),
+        hoursPerDay: z.number().min(0.5).max(12).optional().describe("with `date`: study hours per day (default 2)"),
+        markdown: z.boolean().default(false).describe("true = the full Markdown cram sheet as the text answer"),
+      },
+      outputSchema: PrepPlanOut,
+      annotations: { title: "Get prep plan", ...READ_ONLY },
+    },
+    (args) =>
+      guard(() =>
+        ctx.withRepo(async (repo) => {
+          const { posting, transient: isTransient } = await findPosting(repo, tenantId, transient, args.job);
+          if (isTransient) throw new ToolError("That is a search result, not in the corpus yet.", `Save it first (track_application {"id":"${posting.id}"}), then ask again.`);
+          let budget: PrepBudget | null = null;
+          if (args.budget?.trim() || args.date?.trim()) {
+            budget = parsePrepBudget({ budget: args.budget ?? null, date: args.date ?? null, hoursPerDay: args.hoursPerDay ?? null });
+            if (!budget) throw new ToolError(`Budget must be 15m, 1h, 4h, 1d, 3d or 7d, or a date like 2026-12-20 (got "${args.date ?? args.budget}").`);
+          }
+          const view = await getPrepPlan(repo, tenantId, posting.id, { persist: false, ...(budget ? { budget } : {}) });
+          return ok(prepPlanText(view, { markdown: args.markdown }), prepPlanOut(view));
         }),
       ),
   );

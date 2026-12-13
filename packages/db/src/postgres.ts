@@ -23,6 +23,10 @@ import type {
   ParsedLocation,
   Posting,
   PostingSummary,
+  PrepItemKind,
+  PrepItemState,
+  PrepItemStatus,
+  PrepPlanRecord,
   Profile,
   Resume,
   ResumeAdvice,
@@ -1371,6 +1375,83 @@ export class PgRepository implements Repository {
   async deleteInterviewQuestion(tenantId: string, id: string): Promise<void> {
     await this.q("delete from interview_question where tenant_id = $1 and id = $2", [tenantId, id]);
   }
+
+  // ── prep plans (one per tenant + posting; items keyed plan + kind + ref) ──
+  async getPrepPlan(tenantId: string, postingId: string): Promise<PrepPlanRecord | null> {
+    const { rows } = await this.q("select * from prep_plan where tenant_id = $1 and posting_id = $2", [tenantId, postingId]);
+    return rows[0] ? rowToPrepPlan(rows[0]) : null;
+  }
+  async savePrepPlan(p: PrepPlanRecord): Promise<PrepPlanRecord> {
+    // a base résumé that isn't this tenant's is stored as null
+    const resume = "(select r.id from resume r where r.id = $3::uuid and r.tenant_id = $1::uuid)";
+    const vals = [p.tenantId, p.postingId, p.baseResumeId, p.budget, p.interviewDate, JSON.stringify(p.plan), p.inputHash];
+    const { rows: found } = await this.q<{ id: string }>("select id from prep_plan where tenant_id = $1 and posting_id = $2", [p.tenantId, p.postingId]);
+    if (found[0]) {
+      const { rows } = await this.q(
+        `update prep_plan set posting_id = $2::uuid, base_resume_id = ${resume}, budget = $4, interview_date = $5, plan = $6::jsonb, input_hash = $7, updated_at = now()
+         where id = $8::uuid returning *`,
+        [...vals, found[0].id],
+      );
+      return rowToPrepPlan(rows[0]!);
+    }
+    const insert = (withId: boolean) =>
+      this.q(
+        `insert into prep_plan (${withId ? "id, " : ""}tenant_id, posting_id, base_resume_id, budget, interview_date, plan, input_hash)
+         values (${withId ? "$8::uuid, " : ""}$1, $2, ${resume}, $4, $5, $6::jsonb, $7)
+         ${withId ? "on conflict (id) do nothing" : ""}
+         returning *`,
+        withId ? [...vals, p.id] : vals,
+      );
+    // an id another row already holds is never taken over: the row gets a fresh one
+    let { rows } = await insert(true);
+    if (!rows[0]) ({ rows } = await insert(false));
+    return rowToPrepPlan(rows[0]!);
+  }
+  async deletePrepPlan(tenantId: string, postingId: string): Promise<void> {
+    await this.q("delete from prep_plan where tenant_id = $1 and posting_id = $2", [tenantId, postingId]);
+  }
+  async listPrepItems(tenantId: string, planId: string): Promise<PrepItemState[]> {
+    const { rows } = await this.q("select * from prep_item where tenant_id = $1 and plan_id = $2 order by kind, ref", [tenantId, planId]);
+    return rows.map(rowToPrepItem);
+  }
+  async setPrepItemStatus(tenantId: string, planId: string, kind: PrepItemKind, ref: string, status: PrepItemStatus): Promise<PrepItemState | null> {
+    const { rows } = await this.q(
+      `insert into prep_item (plan_id, tenant_id, kind, ref, status)
+       select p.id, p.tenant_id, $3, $4, $5 from prep_plan p where p.id = $2::uuid and p.tenant_id = $1::uuid
+       on conflict (plan_id, kind, ref) do update set status = excluded.status, updated_at = now()
+       returning *`,
+      [tenantId, planId, kind, ref, status],
+    );
+    return rows[0] ? rowToPrepItem(rows[0]) : null;
+  }
+  async syncPrepItems(
+    tenantId: string,
+    planId: string,
+    items: ReadonlyArray<{ kind: PrepItemKind; ref: string; due: string | null }>,
+  ): Promise<PrepItemState[]> {
+    const kinds = items.map((i) => i.kind);
+    const refs = items.map((i) => i.ref);
+    const dues = items.map((i) => i.due);
+    const owned = await this.db.transaction(async (tx) => {
+      const { rows } = await tx.query("select 1 from prep_plan where id = $1::uuid and tenant_id = $2::uuid", [planId, tenantId]);
+      if (!rows[0]) return false;
+      await tx.query(
+        `delete from prep_item where plan_id = $1::uuid
+           and (kind, ref) not in (select k, r from unnest($2::text[], $3::text[]) as t(k, r))`,
+        [planId, kinds, refs],
+      );
+      await tx.query(
+        `insert into prep_item (plan_id, tenant_id, kind, ref, due)
+         select $1::uuid, $2::uuid, k, r, d from unnest($3::text[], $4::text[], $5::text[]) as t(k, r, d)
+         on conflict (plan_id, kind, ref) do update set
+           due = excluded.due,
+           updated_at = case when prep_item.due is distinct from excluded.due then now() else prep_item.updated_at end`,
+        [planId, tenantId, kinds, refs, dues],
+      );
+      return true;
+    });
+    return owned ? this.listPrepItems(tenantId, planId) : [];
+  }
 }
 
 // ── LLM key at rest ──
@@ -1589,6 +1670,19 @@ function rowToInterviewQuestion(r: SqlRow): InterviewQuestion {
     topics: r.topics ?? [], format: r.format ?? "other", level: r.question_level ?? null, difficulty: num(r.difficulty),
     seenCount: Number(r.seen_count ?? 1), lastSeen: r.last_seen ?? null, basis: r.basis, sources: parseJson(r.sources, []),
     approach: r.approach ?? null, createdAt: isoOrUndefined(r.created_at), updatedAt: isoOrUndefined(r.updated_at),
+  };
+}
+function rowToPrepPlan(r: SqlRow): PrepPlanRecord {
+  return {
+    id: r.id, tenantId: r.tenant_id, postingId: r.posting_id, baseResumeId: r.base_resume_id ?? null, budget: r.budget,
+    interviewDate: r.interview_date ?? null, plan: parseJson(r.plan, {} as PrepPlanRecord["plan"]), inputHash: r.input_hash,
+    createdAt: isoOrUndefined(r.created_at), updatedAt: isoOrUndefined(r.updated_at),
+  };
+}
+function rowToPrepItem(r: SqlRow): PrepItemState {
+  return {
+    planId: r.plan_id, tenantId: r.tenant_id, kind: r.kind, ref: r.ref, status: r.status ?? "todo", due: r.due ?? null,
+    updatedAt: isoOrUndefined(r.updated_at),
   };
 }
 function parseJson<T>(v: unknown, fallback: T): T {

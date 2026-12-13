@@ -102,6 +102,7 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
         "add_interview_notes",
         "draft_document",
         "get_interview_outlook",
+        "get_prep_plan",
         "get_job",
         "jobflow_status",
         "list_applications",
@@ -127,7 +128,7 @@ describe("tools, prompts and resources are listed with valid schemas", () => {
       expect(typeof t.annotations?.openWorldHint, t.name).toBe("boolean");
     }
     const ann = Object.fromEntries(tools.map((t) => [t.name, t.annotations!]));
-    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications", "list_resumes", "list_knowledge", "get_interview_outlook"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
+    for (const n of ["jobflow_status", "list_jobs", "get_job", "list_saved_searches", "list_applications", "list_resumes", "list_knowledge", "get_interview_outlook", "get_prep_plan"]) expect(ann[n]!.readOnlyHint, n).toBe(true);
     for (const n of ["track_application", "save_search", "sync_sources", "draft_document", "prepare_application", "save_interview_research", "add_interview_notes"]) expect(ann[n]!.readOnlyHint, n).toBe(false);
     for (const n of ["search_jobs", "sync_sources", "run_saved_search"]) expect(ann[n]!.openWorldHint, n).toBe(true);
     expect(ann.list_jobs!.openWorldHint).toBe(false);
@@ -403,6 +404,30 @@ describe("list_knowledge", () => {
     expect(forJob.structuredContent.forJob.rules).toEqual(["Voice"]);
     expect(forJob.structuredContent.forJob.notes.every((n: { title: string }) => n.title !== "Private draft")).toBe(true);
     expect(JSON.stringify(forJob.structuredContent)).not.toContain("idempotent writes");
+  });
+});
+
+describe("prep plan", () => {
+  it("get_prep_plan: a read-only plan per round, with outlines, labelled suggested stories and a schedule", async () => {
+    const { client, repo, tenantId, postings } = await fixture();
+    const job = postings[0]!;
+    const r = await call(client, "get_prep_plan", { job: job.id.slice(0, 8), budget: "1h" });
+    expect(r.isError).toBeFalsy();
+    const s = r.structuredContent;
+    expect(s).toMatchObject({ postingId: job.id, stored: false, planId: null });
+    expect(s.plan.rounds.length).toBeGreaterThan(0);
+    expect(s.plan.budget).toEqual({ kind: "preset", preset: "1h" });
+    expect(s.plan.schedule.plannedMinutes).toBeLessThanOrEqual(60);
+    for (const st of s.plan.stories as Array<{ kind: string; title: string }>) if (st.kind === "suggested") expect(st.title).toMatch(/^Suggested \(confirm\)/);
+    expect(text(r)).toMatch(/Outlines only/);
+    // read-only: nothing stored
+    expect(await repo.getPrepPlan(tenantId, job.id)).toBeNull();
+
+    const md = await call(client, "get_prep_plan", { job: job.id, date: "2099-01-03", markdown: true });
+    expect(text(md)).toMatch(/^# Prep plan: /);
+    const bad = await call(client, "get_prep_plan", { job: job.id, budget: "5 weeks" });
+    expect(bad.isError).toBe(true);
+    expect(text(bad)).toMatch(/15m, 1h, 4h/);
   });
 });
 

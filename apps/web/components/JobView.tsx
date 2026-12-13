@@ -624,6 +624,9 @@ export function JobView({
 
       {/* ── interview: loads on its own so this page never waits on it ── */}
       <InterviewPanel postingId={c.id} companyName={c.company} />
+      <p className="prep-link">
+        <a href={`/prep/${c.id}`}>Build prep plan →</a> <span className="muted">topics, practice outlines, stories and a schedule for each round</span>
+      </p>
 
       {/* ── description ── */}
       <section className="card-block ux-desc">

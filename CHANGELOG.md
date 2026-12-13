@@ -35,6 +35,24 @@ All notable changes to JobFlow are documented here. The format follows
 - **Your notes & research**: the Interview panel (job and company pages) lists your own
   reports and questions with a delete button; `jobflow interview <job|company>` lists them
   under "yours" with their ids. The outlook carries them as `own`.
+- **Interview prep plans**: a job page's **Build prep plan →** (`/prep/<job>`), `jobflow prep
+  <job> [--budget 15m|1h|4h|1d|3d|7d | --date YYYY-MM-DD] [--export md]` and the read-only MCP
+  tool `get_prep_plan`. The plan is built deterministically and offline from the interview
+  outlook, the job's skills and must-haves, the résumé that won the job, your Evidence Bank,
+  knowledge base and résumé advice. For each round it gives:
+  - what the round tests and who runs it;
+  - topics ranked by what the job wants × the round × your gap, with skeleton concept cards;
+  - practice questions with outlines, never answers, putting questions asked before first;
+  - stories from your own material, or labelled suggested slots that are never presented as
+    real;
+  - likely résumé probes with a defence from your material;
+  - questions to ask;
+  - flashcards;
+  - a schedule fitted to the budget, with due dates for an interview date.
+
+  Tick items as you go; ticks survive a rebuild. Export the plan as a Markdown cram sheet.
+  Stored per job (`prep_plan`, `prep_item`, migration 0027), private to you. It never affects
+  a score. Guide: [Interview prep plans](docs/guides/interview-prep.md).
 - **Knowledge base**: keep long-form notes about yourself (the full story behind each job,
   projects, research, an answer bank, positioning) and your wording rules. `jobflow kb import`
   takes Markdown files or folders (front matter: `title`, `tags`, `kind: rules`,

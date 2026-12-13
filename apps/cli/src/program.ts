@@ -19,6 +19,7 @@ import * as sync from "./commands/sync.js";
 import * as feed from "./commands/feed.js";
 import * as tailor from "./commands/tailor.js";
 import * as interview from "./commands/interview.js";
+import * as prep from "./commands/prep.js";
 import * as apply from "./commands/apply.js";
 import * as track from "./commands/track.js";
 import * as doctor from "./commands/doctor.js";
@@ -70,6 +71,7 @@ The loop:
   jobflow show 1                       3. one job in full: fit, description, apply checklist
   jobflow tailor 1                     4. a résumé/letter grounded in your own material
   jobflow interview 1                  …the hiring process and past questions, with sources
+  jobflow prep 1 --date 2026-12-20     …a prep plan per round, scheduled until the interview
   jobflow apply 1 --fill               5. pre-fill the form; YOU review and submit
   jobflow track                        6. your applications and follow-ups
 
@@ -93,6 +95,7 @@ Row numbers (1, 2, …) refer to the last feed/search/track listing. Docs: docs/
   feed.register(program, ctx);
   tailor.register(program, ctx);
   interview.register(program, ctx);
+  prep.register(program, ctx);
   apply.register(program, ctx);
   track.register(program, ctx);
   doctor.register(program, ctx);

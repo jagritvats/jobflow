@@ -10,3 +10,4 @@ export * from "./util/hash.js";
 export * from "./resume/index.js";
 export * from "./knowledge/index.js";
 export * from "./interview/index.js";
+export * from "./prep/index.js";

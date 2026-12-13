@@ -31,6 +31,10 @@ import type {
   Match,
   Posting,
   PostingSummary,
+  PrepItemKind,
+  PrepItemState,
+  PrepItemStatus,
+  PrepPlanRecord,
   Profile,
   Resume,
   SalaryBand,
@@ -337,6 +341,31 @@ export interface Repository {
   saveInterviewQuestion(q: InterviewQuestion): Promise<InterviewQuestion>;
   /** delete one of the tenant's OWN questions. */
   deleteInterviewQuestion(tenantId: string, id: string): Promise<void>;
+
+  // ── prep plans (plan §5, M4): one per (tenant, posting), private to the tenant ──
+  /** the tenant's prep plan for a posting, or null */
+  getPrepPlan(tenantId: string, postingId: string): Promise<PrepPlanRecord | null>;
+  /**
+   * Upsert by (tenantId, postingId): an existing row keeps its id and createdAt and takes the
+   * rest from `p`. A `baseResumeId` that isn't one of the tenant's résumés is stored as null.
+   * The posting must exist (FK).
+   */
+  savePrepPlan(p: PrepPlanRecord): Promise<PrepPlanRecord>;
+  /** delete the tenant's plan for a posting; its items go with it */
+  deletePrepPlan(tenantId: string, postingId: string): Promise<void>;
+  /** the tenant's item states for one plan, by (kind, ref) */
+  listPrepItems(tenantId: string, planId: string): Promise<PrepItemState[]>;
+  /**
+   * Set one item's status (upsert by planId + kind + ref; an existing row keeps its `due`).
+   * Returns null — and writes nothing — when the plan isn't the tenant's.
+   */
+  setPrepItemStatus(tenantId: string, planId: string, kind: PrepItemKind, ref: string, status: PrepItemStatus): Promise<PrepItemState | null>;
+  /**
+   * After a (re)build: rows for the given items are kept (status untouched, `due` updated),
+   * missing ones are inserted as `todo`, and rows for items no longer in the plan are deleted.
+   * Returns the plan's rows. A plan that isn't the tenant's: nothing written, [] returned.
+   */
+  syncPrepItems(tenantId: string, planId: string, items: ReadonlyArray<{ kind: PrepItemKind; ref: string; due: string | null }>): Promise<PrepItemState[]>;
 }
 
 export interface InterviewReportFilter {

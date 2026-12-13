@@ -19,3 +19,4 @@ export * from "./sync-progress.js";
 export * from "./resumes.js";
 export * from "./knowledge.js";
 export * from "./interview.js";
+export * from "./prep.js";

@@ -435,6 +435,25 @@ never fetches those from the server; capture them with the browser extension) an
 write-up sites (add those with `note --reported`). The outlook lists your own items under
 "yours" with the ids `rm` takes; `--json` prints the full outlook, ids included (`own`).
 
+### `jobflow prep`
+
+A prep plan for a job's interviews, built offline from the interview outlook and your own
+material. For each round it gives what the round tests, topics ranked by what the job wants ×
+the round × your gaps, practice questions with outlines (never answers), stories from your
+Evidence Bank or labelled suggested slots, and likely résumé probes. It schedules all of it for
+your budget. Details: [Interview prep plans](guides/interview-prep.md).
+
+```bash
+pnpm jobflow prep 3                          # row 3 of the last listing; 4 hours by default
+pnpm jobflow prep 3 --budget 1h              # 15m | 1h | 4h | 1d | 3d | 7d
+pnpm jobflow prep 3 --date 2026-12-20        # day by day until the interview (--hours 3 per day)
+pnpm jobflow prep 3 --export md -o prep.md   # the whole plan as a Markdown cram sheet (stdout without -o)
+pnpm jobflow prep 3 --done concept:hld.caching   # tick items (--skip, --todo); ids are shown per item
+```
+
+The budget is remembered. The plan rebuilds when an input changes (`--rebuild` forces it),
+and your ticks survive for every item still in the plan.
+
 ### `jobflow apply`
 
 ```bash
